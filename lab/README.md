@@ -64,3 +64,13 @@ lab/verify/tokens-check.sh site-a          # boundary + policy, writes evidence
 ```
 Set `SITE_A_VM_STORAGE` in `.env` first. Re-running is safe: existing tokens are kept
 (their secret can't be shown again); rotation is its own card.
+
+## Guest networks (`sdn` stage)
+
+```
+lab/push-stage.sh site-a sdn      # vmbr90, zone cloudref, VNets, VNet ACLs (after tokens)
+lab/verify/sdn-check.sh site-a
+```
+It reloads host networking once to add `vmbr90`, but refuses if the GUI has pending network
+changes or the running config differs from the file, and puts the file back if host
+addresses or routes move.

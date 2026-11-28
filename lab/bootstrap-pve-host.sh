@@ -9,6 +9,7 @@
 #   bootstrap-pve-host.sh firewall          Host firewall split (E-01) with a timed rollback
 #   bootstrap-pve-host.sh firewall-confirm  Keep the firewall: cancel the pending rollback
 #   bootstrap-pve-host.sh tokens            Token policy, pools, roles, users, tokens, ACLs (INV-02)
+#   bootstrap-pve-host.sh sdn               Guest trunk vmbr90, VLAN zone, tenant VNets, VNet ACLs
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -55,6 +56,7 @@ usage: bootstrap-pve-host.sh <stage>
   firewall           Host firewall split (E-01); rolls back after FW_ROLLBACK_SECS unless confirmed
   firewall-confirm   Keep the firewall: cancel the pending rollback
   tokens             Token policy, pools, roles, users, privsep tokens, ACLs (needs VM_STORAGE)
+  sdn                vmbr90 guest trunk, VLAN zone cloudref, tenant VNets and their ACLs
   status             Show what the stages have set up
 EOF
 }
@@ -531,6 +533,154 @@ $pending secret(s) waiting on the host. From the workstation:
 NEXT
 }
 
+# --- sdn: guest trunk vmbr90, VLAN zone, tenant VNets, VNet ACLs (INV-05) ---------------
+# vmbr90 is VLAN-aware with no physical port, no host address and IPv6 off: the host has no
+# presence on guest networks. The VLAN zone puts one VNet per tenant VLAN on it (third
+# octet = VLAN ID). PVE 9.3 pools hold only VMs and storage, so the tenant boundary on
+# networks is the ACL on /sdn/zones/<zone>/<vnet>, granted here once the VNets exist.
+# Site A spike: vnetta (110, tenant A) gets the tenant ACL; vnettb (120, tenant B) stays
+# without one so Test 1 can prove the 403.
+
+SDN_ZONE="cloudref"
+GUEST_BRIDGE="vmbr90"
+NET_IF_FILE="/etc/network/interfaces"
+NET_MARKER="#cloud-ref: guest trunk (sdn stage). No physical port, no host IP, IPv6 off."
+
+sdn_vnets() { # site -> "vnet:tag:alias:tenant-acl(1|0)" lines
+  case "$1" in
+    site-a) printf '%s\n' "vnetta:110:tenant-a (C3):1" "vnettb:120:tenant-b (C2), no ACL in the spike:0" ;;
+    site-b) printf '%s\n' "vnetadr:210:tenant-a DR (C3):1" ;;
+  esac
+}
+
+host_net_fingerprint() { # what must not change when vmbr90 is added
+  { ip -4 -o addr show | grep -v -e ' vnet' -e " $GUEST_BRIDGE" | awk '{print $2, $4}'
+    ip -4 route show default; ip -6 route show default
+  } | sort
+}
+
+ensure_guest_bridge() {
+  if grep -qx "auto $GUEST_BRIDGE" "$NET_IF_FILE"; then
+    grep -qxF "$NET_MARKER" "$NET_IF_FILE" \
+      || die "$GUEST_BRIDGE is already defined in $NET_IF_FILE but not by this stage: check it by hand"
+    return 1 # nothing to do
+  fi
+  [[ ! -e /etc/network/interfaces.new ]] \
+    || die "/etc/network/interfaces.new exists: apply or revert the pending network changes in the GUI first"
+  if ifquery -a -c 2>&1 | grep -qiE '\[ *fail *\]'; then
+    die "running network config differs from $NET_IF_FILE (ifquery -a -c): a reload would apply more than $GUEST_BRIDGE"
+  fi
+  ip link show "$GUEST_BRIDGE" >/dev/null 2>&1 && die "$GUEST_BRIDGE exists at runtime but not in $NET_IF_FILE"
+
+  local before after backup
+  before=$(host_net_fingerprint)
+  backup="$NET_IF_FILE.cloud-ref-$(date -u +%Y%m%dT%H%M%SZ)"
+  cp -p "$NET_IF_FILE" "$backup"
+  cat >> "$NET_IF_FILE" <<IFACE
+
+auto $GUEST_BRIDGE
+iface $GUEST_BRIDGE inet manual
+	bridge-ports none
+	bridge-stp off
+	bridge-fd 0
+	bridge-vlan-aware yes
+	bridge-vids 2-4094
+	post-up sysctl -q -w net.ipv6.conf.$GUEST_BRIDGE.disable_ipv6=1
+$NET_MARKER
+IFACE
+  if ! ifreload -a; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "ifreload failed; restored $NET_IF_FILE from $backup"
+  fi
+  after=$(host_net_fingerprint)
+  if [[ "$before" != "$after" ]]; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "host addresses or default routes changed during the reload; restored $NET_IF_FILE from $backup"
+  fi
+  log OK "$GUEST_BRIDGE added (backup $backup); host addresses and routes unchanged"
+  return 0
+}
+
+sdn_get() { pvesh get "$1" --output-format json 2>/dev/null || echo '[]'; }
+
+stage_sdn() {
+  require_root
+  require_pve
+  local site node changed=0
+  site=$(site_name)
+  [[ "$site" == site-a || "$site" == site-b ]] || die "WG_OOB_ADDR must identify the site (10.90.253.1 or .2)"
+  node=$(hostname -s)
+  for u in tofu-tenant@pve tofu-platform@pve; do
+    [[ "$(token_state "$u")" != "missing" ]] || die "$u!$TOKEN_ID not found: run the tokens stage first"
+  done
+
+  ensure_guest_bridge && changed=1
+
+  # Zone
+  local zone_bridge
+  zone_bridge=$(sdn_get /cluster/sdn/zones | python3 -c 'import json,sys
+for z in json.load(sys.stdin):
+    if z["zone"] == sys.argv[1]: print(z.get("type", "") + ":" + z.get("bridge", "")); break' "$SDN_ZONE")
+  if [[ -z "$zone_bridge" ]]; then
+    pvesh create /cluster/sdn/zones --zone "$SDN_ZONE" --type vlan --bridge "$GUEST_BRIDGE" --nodes "$node" --ipam pve
+    log OK "zone $SDN_ZONE (vlan on $GUEST_BRIDGE)"
+    changed=1
+  elif [[ "$zone_bridge" != "vlan:$GUEST_BRIDGE" ]]; then
+    die "zone $SDN_ZONE exists as $zone_bridge, expected vlan:$GUEST_BRIDGE"
+  fi
+
+  # VNets
+  local vnet tag alias acl have
+  while IFS=: read -r vnet tag alias acl; do
+    have=$(sdn_get /cluster/sdn/vnets | python3 -c 'import json,sys
+for v in json.load(sys.stdin):
+    if v["vnet"] == sys.argv[1]: print(v.get("zone", "") + ":" + str(v.get("tag", ""))); break' "$vnet")
+    if [[ -z "$have" ]]; then
+      pvesh create /cluster/sdn/vnets --vnet "$vnet" --zone "$SDN_ZONE" --tag "$tag" --alias "$alias"
+      log OK "vnet $vnet (VLAN $tag, $alias)"
+      changed=1
+    elif [[ "$have" != "$SDN_ZONE:$tag" ]]; then
+      die "vnet $vnet exists as $have, expected $SDN_ZONE:$tag"
+    fi
+  done < <(sdn_vnets "$site")
+
+  if [[ $changed -eq 1 ]] || pvesh get /cluster/sdn/vnets --pending 1 --output-format json 2>/dev/null | grep -q '"state"'; then
+    local before
+    before=$(host_net_fingerprint)
+    pvesh set /cluster/sdn
+    sleep 3
+    [[ "$before" == "$(host_net_fingerprint)" ]] \
+      || log WARN "host addresses or default routes changed after the SDN apply: check now"
+    log OK "SDN applied"
+  fi
+
+  # ACLs: VNets exist now.
+  while IFS=: read -r vnet tag alias acl; do
+    [[ "$acl" == "1" ]] && grant "/sdn/zones/$SDN_ZONE/$vnet" CloudRefNet tofu-tenant@pve
+  done < <(sdn_vnets "$site")
+  grant "/sdn/zones/localnetwork/$GUEST_BRIDGE" CloudRefNet tofu-platform@pve
+
+  # Actual state
+  ip -d link show "$GUEST_BRIDGE" | grep -q 'vlan_filtering 1' || die "$GUEST_BRIDGE is not VLAN-aware"
+  [[ -z "$(ip -o addr show dev "$GUEST_BRIDGE")" ]] || die "$GUEST_BRIDGE carries an address: $(ip -o addr show dev "$GUEST_BRIDGE" | awk '{print $4}' | tr '\n' ' ')"
+  [[ "$(sysctl -n "net.ipv6.conf.$GUEST_BRIDGE.disable_ipv6")" == "1" ]] || die "IPv6 is not disabled on $GUEST_BRIDGE"
+  if ip -o link show master "$GUEST_BRIDGE" | grep -vE ' (vnet|tap|fwpr|veth)' | grep -q .; then
+    die "$GUEST_BRIDGE has a physical port: $(ip -o link show master "$GUEST_BRIDGE" | awk -F': ' '{print $2}' | tr '\n' ' ')"
+  fi
+  while IFS=: read -r vnet tag alias acl; do
+    ip link show "$vnet" >/dev/null 2>&1 || die "vnet bridge $vnet is not up after the SDN apply"
+  done < <(sdn_vnets "$site")
+
+  cat <<NEXT
+[OK] sdn stage done on $node ($site): $GUEST_BRIDGE (VLAN-aware, no port, no address, IPv6 off),
+     zone $SDN_ZONE, VNets $(sdn_vnets "$site" | cut -d: -f1,2 | tr '\n' ' ')
+     tenant ACL on: $(sdn_vnets "$site" | awk -F: '$4==1{print $1}' | tr '\n' ' ')
+     platform ACL on: localnetwork/$GUEST_BRIDGE
+
+Check from the workstation: lab/verify/sdn-check.sh $site
+NEXT
+}
+
 stage_status() {
   require_root
   if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
@@ -552,6 +702,7 @@ case "${1:-}" in
   firewall) stage_firewall ;;
   firewall-confirm) stage_firewall_confirm ;;
   tokens) stage_tokens ;;
+  sdn) stage_sdn ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

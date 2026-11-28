@@ -398,6 +398,8 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | --- | --- |
 | `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, refuses a port already in use (first run and on any port change), checks route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (default 51821, from `SITE_*_WG_OOB_PORT` in `.env`). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. **`firewall`** (E-01 split): `cluster.fw` (`local_network` alias + `management` IPSet = operator), `host.fw` with `nftables: 1` (WAN `udp/<wg-oob port>`, `:8006`/`:22` from the operator on `wg-oob`, temporary `tailscale0` + `udp/41641` until `tailscaled-off`, `FW_TAILSCALE_TEMP=0` drops them), `pveproxy` on all addresses with `POLICY=deny`, `ALLOW_FROM=127.0.0.1,::1,<operator>`. Refuses to replace an enabled unmanaged `host.fw` or a non-trivial `cluster.fw`. Backs up all three files, arms a transient `cloud-ref-fw-rollback` timer (`FW_ROLLBACK_SECS`, default 600) before changing anything; **`firewall-confirm`** cancels it after the workstation checks pass. |
 | `lab/bootstrap-pve-host.sh` **`tokens`** | Datacenter `token-policy` (`require-expiry`, `max-lifetime` 90 d, `require-privilege-separation`). Pools `cloud-ref` (tenant VMs), `cloud-ref-platform` (edge-gw, probe), `cloud-ref-templates`. Roles `CloudRefVM`, `CloudRefStorage`, `CloudRefNet` (`SDN.Use` only), `CloudRefClone`, `CloudRefProbe`; no `Sys.*`. Users `tofu-tenant`, `tofu-platform`, `tofu-probe` `@pve` (no password), privsep tokens `!cloud-ref`, 89 d. ACLs set for user and token: tenant → own pool, templates (clone), VM storage; platform → own pool, templates, storage, `/sdn/zones/localnetwork/vmbr0`; probe → `/vms/<probe>` power only. VNet ACLs come with `sdn`. Secrets go only to `/root/cloud-ref/tokens/*.secret` (0600). Inputs: `VM_STORAGE` (from `SITE_*_VM_STORAGE`), optional `PROBE_VMID` (8150/8250), `TOKEN_DAYS`. Never regenerates an existing token. |
+| `lab/bootstrap-pve-host.sh` **`sdn`** | Adds `vmbr90` to `/etc/network/interfaces` (VLAN-aware, `bridge-ports none`, no address, `post-up` disables IPv6) after checking there are no pending GUI changes and no running-vs-file drift (`ifquery -a -c`); reloads, and restores the file if host addresses or default routes changed. VLAN zone `cloudref` on `vmbr90`; VNets per site (A: `vnetta` 110 tenant A, `vnettb` 120 tenant B; B: `vnetadr` 210). ACLs: tenant `SDN.Use` on its own VNet only (none on `vnettb`, for Test 1), platform on `localnetwork/vmbr90`. Needs the `tokens` stage first. |
+| `lab/verify/sdn-check.sh` | Host: `vmbr90` VLAN-aware, no port, no address, IPv6 off, VNet bridges up. API (`/access/permissions` per token): tenant may use only its own VNet; platform `vmbr0` + `vmbr90`, no tenant VNet. |
 | `lab/workstation/fetch-tokens.sh` | Moves pending secrets into the login Keychain (service `cloud-ref-pve`, account `<site>/<user>!cloud-ref`) via `security -i` on stdin, then deletes the host copy. |
 | `lab/verify/tokens-check.sh` | Pre-VM part of Test 1 per token over `wg-oob`: own pool 200, other pools and non-kit VMs 403, no host network or cluster-option leak; on the host, the policy refuses no-expiry, no-privsep and > 90 d tokens. Evidence `evidence/tokens-<site>-*.json`. |
 | `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. reads `.env` (incl. per-site port), copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
@@ -443,9 +445,15 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - `GET /nodes/<node>/network` and `GET /cluster/options` answer any authenticated token with
   200 and a filtered view (physical NIC names; `allowed-tags`/`token-policy`), not 403 as
   Test 1 assumed. Test 1 now asserts no addresses, bridges or other options leak.
+- PVE 9.3 pools hold only VMs and storage, not SDN zones or VNets: the tenant boundary on
+  networks is the ACL on `/sdn/zones/cloudref/<vnet>` (the RFC's "VNets as pool members" is
+  not possible).
+- SDN-generated VNet bridges (`vnetta`, `vnettb`) carry an IPv6 link-local address on the
+  host, so the host is present on tenant VLANs; only the host firewall's default input drop
+  keeps it closed there. `vmbr90` itself has none. Open: disable IPv6 on VNet bridges too.
 - `SDN.Use` on `/sdn/zones/localnetwork/<bridge>` (needed to attach a NIC) also exposes that
   bridge's full config (addresses, gateway, ports) in the network listing; removing
-  `SDN.Audit` does not change it. Affects `tofu-platform` for `vmbr0`. Open: accept as residual.
+  `SDN.Audit` does not change it. Affects `tofu-platform` for `vmbr0` and `vmbr90`. Open: accept as residual.
 - The tenant token's `VM.Config.Network` can set `firewall=0` on its own VMs' NICs and edit
   their firewall options. Acceptable in the fully managed model (the MSP runs Tofu), but it
   means the hypervisor layer of INV-05 is only as strong as the tenant Tofu code. Test 1 should
@@ -463,7 +471,7 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 ## 10. Planned repo layout (from the RFC)
 
 - `lab/bootstrap-pve-host.sh`: grows stages: `firewall` (split above), `tokens` (policy, roles,
-  users, tokens, ACLs), `sdn` (VLAN zone on `vmbr90`, VNets as pool members), `template`
+  users, tokens, ACLs), `sdn` (VLAN zone on `vmbr90`, VNets guarded by ACLs; pools cannot hold VNets), `template`
   (ASM-01 check, AlmaLinux 10 GenericCloud → `tmpl-almalinux-10` in the VMID range),
   later `host-plane` (Site B: `vmbr91`, `msp_oob`, apt-cacher-ng, journal upload).
 - OpenTofu: aliased `bpg/proxmox` providers (`site_a`, `site_b`) against the `wg-oob` endpoints,
@@ -551,6 +559,7 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
 2. ~~`firewall` stage on both hosts~~ (done 2026-11-28); next: Test 3 steps 1–3 and 5–6 on both.
    `tokens` stage on Site A (done 2026-11-28; one open acceptance question, see findings).
+   `sdn` stage on Site A (done 2026-11-28).
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0

@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -46,7 +46,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status|firewall|firewall-confirm|tokens) ;;
+  wg-oob|status|firewall|firewall-confirm|tokens|sdn) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
