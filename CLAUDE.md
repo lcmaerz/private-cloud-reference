@@ -409,6 +409,9 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `tofu/spike-site-a.tf` | `edge-gw-a` 8101 (platform, `cloud-ref-platform`; `vmbr0` `link_down` until it has a public IP, `vmbr90` trunk `101;102;110;120`), `tenant-a-app-01` 8121 (tenant, `cloud-ref`, `vnetta`, firewall module, `10.90.110.21`), `probe-a-110` 8150 (platform, `vmbr90` tag 110, firewall off, never started by Tofu, `ignore_changes = [started]`). Full clones of 8190, cloud-init user `ops` with `~/.ssh/cloud-ref_ed25519.pub`. VMID range check via `terraform_data` precondition. `power_on` (default false) gates start: two-phase first boot. |
 | `tofu/outputs.tf` | `topology_contract` (schema_version 1): per host `site`, `role`, `tenant`, `data_class`, `address` (edge-gw: `wg0` `10.90.254.x`; guests: VLAN address), `jump` (host to ProxyJump through), `vm_id`. Precondition: every jump names a host in the contract. |
 | `config/inventory/tofu_inventory.py` | Ansible dynamic inventory (stdlib only): reads the contract via `tofu/run.sh output -json` (or `TOPOLOGY_CONTRACT_FILE`), refuses unknown `schema_version`, invalid names, unknown or chained jumps. Groups `site_*`, `role_*`, `tenant_*`, `dataclass_*`; host vars `ansible_host`, `ansible_user: ops`, `cloud_ref`, ProxyJump via the jump host's address. |
+| `ansible.cfg` + `playbooks/bootstrap-edge.yml` | Day-0 for `role_edge_gw`: `ip_forward=0`, `rp_filter=1`, IPv6 forwarding off; `wireguard-tools`, `nftables`, `chrony` (NTS upstreams); `wg0` key generated on the gateway, `wg0` = `10.90.254.x/24` `udp/51820` with the operator peer `.10`; Day-0 `inet msp-edge` (input/forward policy drop; `wg0` transport, SSH from the operator on `wg0`, SSH on `eth0` only from `DAY0_SSH_SOURCE` while set), loaded with a `systemd-run` rollback that flushes unless a fresh SSH connection gets in. Fetches the `wg0` public key to `lab/workstation/keys/` (gitignored). Full ruleset + forward gate = `edge-nft`. |
+| `lab/edge-day0.sh` | `site-a`: runs the playbook against the WAN address with `DAY0_SSH_SOURCE=OPERATOR_PUBLIC_IP` (needs `edge_day0_ssh=true` in Tofu first). `site-a --close`: re-runs it over `wg0` without the Day-0 rule. |
+| `lab/verify/edge-day0-check.sh` | WAN `:22` closed from outside, SSH over `wg0` works, gateway sysctls/`wg0`/`msp-edge` policies, no WAN SSH rule, hypervisor WAN rules = `udp/51820` only. |
 | `tofu/run.sh` | Wrapper (bash 3.2): `up` = apply `power_on=false` then `power_on=true`; `init-passphrase` generates the state passphrase into the Keychain (`cloud-ref-tofu` / `state-passphrase`) without printing it; otherwise exports `TF_VAR_*` from `.env` (`SITE_A_NODE`, `SITE_A_VM_STORAGE`) and the Keychain (tokens, passphrase) and runs `tofu -chdir=tofu`. |
 | `lab/verify/tofu-state-check.sh` | V-06 state half: state is an encrypted envelope without plaintext resources, no Keychain secret appears in it, wrong passphrase is refused, plan file is not a plain plan archive. |
 | `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. reads `.env` (incl. per-site port), copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
@@ -449,6 +452,20 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   activates them, and the nftables backend wants the VM restarted first.
 - Same findings as Site A: `vmbr0` forwarding=1 (Tailscale), `rp_filter=2`.
 - The Claude desktop app needs macOS Local Network permission to probe LAN hosts.
+
+**Lab findings (edge-bootstrap):**
+- The hoster delivers extra IPv4s either bridged (on-link in the host's /24, answered by the
+  VM's own MAC: what edge-gw-a uses) or routed to the host's main IP (another block). A routed
+  IP would put the host in edge-gw-a's WAN path, so it was not used. Because Site A forwards
+  (Tailscale), packets for an unassigned routed IP bounce host <-> hoster gateway until TTL
+  expiry; harmless, noted with the `vmbr0` forwarding finding.
+- The macOS WireGuard app runs one tunnel at a time, so `wg0` peers share the `wg-oob` tunnel
+  and the workstation key. macOS treats the tunnel as point-to-point and picks `10.90.253.10`
+  as source even with `/24` addresses; edge gateways accept only `10.90.254.10` (cryptokey
+  routing drops the rest after a successful handshake). The inventory binds SSH to
+  `10.90.254.10` for `wg0` targets (`BindAddress`, and a binding `ProxyCommand` for hosts
+  behind the gateway, since `ProxyJump` can't carry it).
+- AlmaLinux's guest agent refuses `guest-exec`; checks run over SSH instead.
 
 **Lab findings (tokens, PVE 9.3):**
 - `GET /nodes/<node>/network` and `GET /cluster/options` answer any authenticated token with
@@ -578,8 +595,12 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    firewall in place, no drift). Phase 2 (`power_on=true`) starts edge-gw-a and tenant-a-app-01.
    edge-gw-a's WAN NIC stays link-down until it has its own public IP (operator decision).
    `inventory` (2026-11-28): contract output applied (outputs only); `ansible-inventory --graph`
-   shows site/role/tenant/dataclass groups. Guests reach Ansible through `ops@10.90.254.1`,
-   which exists once `edge-bootstrap` + `wg0` are up.
+   shows site/role/tenant/dataclass groups.
+   `edge-bootstrap` (2026-11-28): edge-gw-a has its own bridged public IPv4 on `vmbr0`
+   (`SITE_A_EDGE_WAN_ADDR`, hypervisor firewall: ipfilter + `udp/51820` only). Day-0 ran over a
+   temporary SSH allow from the operator's public IP (`edge_day0_ssh`), then was closed in both
+   the edge filter and the hypervisor firewall; Ansible reaches edge-gw-a over `wg0` via the
+   inventory. `edge-day0-check` passes 12/12.
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0

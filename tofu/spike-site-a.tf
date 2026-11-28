@@ -108,9 +108,9 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
   }
 
   network_device = [
-    # eth0: WAN on vmbr0. Link down until edge-gw-a has its own public address: an
-    # unconfigured NIC on the hoster's network would still send link-local frames.
-    merge(local.nic, { bridge = "vmbr0", disconnected = true }),
+    # eth0: WAN on vmbr0 with its own bridged public IPv4. The hypervisor firewall below
+    # pins the address (ipfilter) and admits only wg0 and the temporary Day-0 SSH.
+    merge(local.nic, { bridge = "vmbr0", firewall = true }),
     # eth1: trunk on vmbr90 for the Site A VLANs; nftables on the gateway is the filter.
     merge(local.nic, { bridge = "vmbr90", trunks = "101;102;110;120" }),
   ]
@@ -118,11 +118,39 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
   initialization {
     datastore_id = var.site_a_vm_storage
     interface    = "ide2"
+    # eth0 only; the trunk's VLAN subinterfaces are configured by Ansible.
+    ip_config {
+      ipv4 {
+        address = var.site_a_edge_wan_address
+        gateway = var.site_a_edge_wan_gateway
+      }
+    }
+    dns {
+      # Upstream for the gateway's own updates (Quad9, Swiss non-profit). Tenants never
+      # see these: they resolve against edge-gw-a, which is non-recursive for them.
+      servers = ["9.9.9.9", "149.112.112.112"]
+    }
     user_account {
       username = "ops"
       keys     = [trimspace(var.vm_ssh_public_key)]
     }
   }
+}
+
+# Hypervisor firewall on edge-gw-a's WAN NIC: the gateway filters everything else itself,
+# so this layer only pins its public address and keeps management off the internet.
+module "edge_gw_a_wan_firewall" {
+  source    = "./modules/vm-firewall"
+  providers = { proxmox = proxmox.site_a_platform }
+
+  node_name     = var.site_a_node
+  vm_id         = proxmox_virtual_environment_vm.edge_gw_a.vm_id
+  addresses     = [split("/", var.site_a_edge_wan_address)[0]]
+  output_policy = "ACCEPT"
+  rules = concat(
+    [{ type = "in", proto = "udp", dport = "51820", comment = "wg0 (Plane 2)" }],
+    var.edge_day0_ssh ? [{ type = "in", proto = "tcp", dport = "22", source = var.operator_public_ip, comment = "TEMPORARY Day-0 SSH from the operator (edge_day0_ssh)" }] : [],
+  )
 }
 
 # --- tenant-a-app-01 (tenant token) ---------------------------------------------------

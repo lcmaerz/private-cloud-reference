@@ -9,3 +9,4 @@ lab/workstation/*.conf
 .DS_Store
 evidence/
 __pycache__/
+lab/workstation/keys/

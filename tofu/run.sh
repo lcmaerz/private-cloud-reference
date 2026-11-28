@@ -9,7 +9,8 @@
 #                                   apply with power_on=true
 #   tofu/run.sh <any tofu command>
 #
-# From .env:      SITE_A_NODE, SITE_A_VM_STORAGE (NG-04: not in Git)
+# From .env:      SITE_A_NODE, SITE_A_VM_STORAGE, SITE_A_EDGE_WAN_ADDR, SITE_A_EDGE_WAN_GW,
+#                 OPERATOR_PUBLIC_IP (NG-04: not in Git)
 #                 VM_SSH_PUBKEY_FILE (default ~/.ssh/cloud-ref_ed25519.pub)
 # From Keychain:  cloud-ref-pve   site-a/tofu-tenant@pve!cloud-ref, site-a/tofu-platform@pve!cloud-ref
 #                 cloud-ref-tofu  state-passphrase
@@ -83,8 +84,12 @@ export TF_VAR_vm_ssh_public_key
 
 TF_VAR_site_a_node=$SITE_A_NODE
 TF_VAR_site_a_vm_storage=$SITE_A_VM_STORAGE
+TF_VAR_site_a_edge_wan_address=${SITE_A_EDGE_WAN_ADDR:-}
+TF_VAR_site_a_edge_wan_gateway=${SITE_A_EDGE_WAN_GW:-}
+TF_VAR_operator_public_ip=${OPERATOR_PUBLIC_IP:-}
 export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_platform_token \
-  TF_VAR_site_a_node TF_VAR_site_a_vm_storage
+  TF_VAR_site_a_node TF_VAR_site_a_vm_storage TF_VAR_site_a_edge_wan_address \
+  TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip
 
 if [ "${1:-}" = "up" ]; then
   shift

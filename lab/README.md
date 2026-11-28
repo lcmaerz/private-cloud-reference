@@ -104,3 +104,16 @@ ansible-inventory -i config/inventory/tofu_inventory.py --graph
 ```
 Built from the `topology_contract` OpenTofu output (no static hosts file). Edge gateways are
 reached on `wg0`; everything else jumps through its site's edge gateway.
+
+## Edge gateway Day-0 (`edge-bootstrap`)
+
+```
+tofu/run.sh apply -var power_on=true -var edge_day0_ssh=true   # temporary SSH from OPERATOR_PUBLIC_IP
+lab/edge-day0.sh site-a                                         # bootstrap-edge.yml over that path
+lab/workstation/render-wg-oob.sh                                # adds the edge-gw-a wg0 peer; paste into the app
+lab/edge-day0.sh site-a --close                                 # over wg0: drop the Day-0 rule on the gateway
+tofu/run.sh apply -var power_on=true                            # drop it on the hypervisor firewall
+lab/verify/edge-day0-check.sh site-a
+```
+Needs `SITE_A_EDGE_WAN_ADDR`, `SITE_A_EDGE_WAN_GW` and `OPERATOR_PUBLIC_IP` in `.env`, and the
+VM key loaded (`ssh-add --apple-use-keychain ~/.ssh/cloud-ref_ed25519`).

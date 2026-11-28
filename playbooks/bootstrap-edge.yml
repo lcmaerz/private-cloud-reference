@@ -1,0 +1,203 @@
+# bootstrap-edge.yml: Day-0 for an edge gateway (RFC-001 section 5, card edge-bootstrap).
+#
+#   lab/edge-day0.sh site-a          (runs this over the temporary Day-0 SSH path)
+#
+# Brings the gateway to the point where Ansible reaches it over wg0 (Plane 2):
+#   - forwarding off and rp_filter strict before anything else (fail-closed while unconfigured)
+#   - wireguard-tools, nftables, chrony; chrony on NTS upstreams
+#   - wg0 key generated on the gateway; wg0 = 10.90.254.x/24, udp/51820, operator peer .10
+#   - Day-0 input filter (table inet msp-edge): wg0 transport, SSH from the operator on wg0,
+#     and SSH on eth0 only from day0_ssh_source while that is set. Loaded with a rollback
+#     timer that flushes the ruleset unless the new SSH connection succeeds.
+# The full ruleset, VLAN subinterfaces and the forward gate are the edge-nft card.
+- name: Day-0 bootstrap of the edge gateway
+  hosts: role_edge_gw
+  become: true
+  gather_facts: true
+  vars:
+    wg0_address: "10.90.254.{{ (cloud_ref.site == 'a') | ternary(1, 2) }}"
+    wg0_port: 51820
+    operator_wg0_ip: 10.90.254.10
+    operator_wg_pubkey: "{{ lookup('env', 'OPERATOR_WG_PUBKEY') }}"
+    day0_ssh_source: "{{ lookup('env', 'DAY0_SSH_SOURCE') }}"
+    wan_if: eth0
+    nft_rollback_secs: 180
+  tasks:
+    - name: Refuse to run without the operator's wg public key
+      ansible.builtin.assert:
+        that:
+          - operator_wg_pubkey is match('^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$')
+        fail_msg: "OPERATOR_WG_PUBKEY is missing or not a WireGuard public key"
+
+    - name: Forwarding off, strict reverse-path filter, no IPv6 forwarding
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/90-cloud-ref-edge.conf
+        reload: true
+      loop: "{{ sysctls | dict2items }}"
+      vars:
+        sysctls:
+          net.ipv4.ip_forward: "0"
+          net.ipv4.conf.all.rp_filter: "1"
+          net.ipv4.conf.default.rp_filter: "1"
+          net.ipv6.conf.all.forwarding: "0"
+
+    - name: Hostname
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Packages (edge gateways patch from upstream, a documented exception)
+      ansible.builtin.dnf:
+        name: [wireguard-tools, nftables, chrony]
+        state: present
+
+    - name: chrony on NTS upstreams
+      ansible.builtin.copy:
+        dest: /etc/chrony.conf
+        mode: "0644"
+        content: |
+          # Managed by bootstrap-edge.yml. Client only; serving the VLANs is site.yml.
+          server ptbtime1.ptb.de iburst nts
+          server nts.netnod.se iburst nts
+          server time.cloudflare.com iburst nts
+          ntsdumpdir /var/lib/chrony
+          driftfile /var/lib/chrony/drift
+          makestep 1.0 3
+          rtcsync
+      notify: Restart chronyd
+
+    - name: wg0 key (generated here; the private key never leaves the gateway)
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        [ -s /etc/wireguard/wg0.key ] || wg genkey > /etc/wireguard/wg0.key
+        wg pubkey < /etc/wireguard/wg0.key > /etc/wireguard/wg0.pub
+        cat /etc/wireguard/wg0.pub
+      args:
+        executable: /bin/bash
+      register: wg0_pub
+      changed_when: false
+
+    - name: wg0 config (the private key is loaded by PostUp, so the file holds no secret)
+      ansible.builtin.copy:
+        dest: /etc/wireguard/wg0.conf
+        mode: "0600"
+        content: |
+          # Managed by bootstrap-edge.yml. Plane 2: guest admin + inter-site (section 5).
+          [Interface]
+          Address = {{ wg0_address }}/24
+          ListenPort = {{ wg0_port }}
+          PostUp = wg set %i private-key /etc/wireguard/wg0.key
+
+          [Peer]
+          # operator workstation
+          PublicKey = {{ operator_wg_pubkey }}
+          AllowedIPs = {{ operator_wg0_ip }}/32
+      register: wg0_conf
+
+    - name: wg0 up
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        enabled: true
+        state: "{{ wg0_conf.changed | ternary('restarted', 'started') }}"
+
+    - name: Day-0 input filter
+      ansible.builtin.copy:
+        dest: /etc/nftables/msp-edge.nft
+        mode: "0600"
+        content: |
+          #!/usr/sbin/nft -f
+          # Managed by bootstrap-edge.yml (Day-0). Replaced by the full ruleset (edge-nft).
+          flush ruleset
+
+          table inet msp-edge {
+            chain input {
+              type filter hook input priority filter; policy drop;
+              iif "lo" accept
+              ct state established,related accept
+              ct state invalid drop
+              iifname "{{ wan_if }}" udp dport {{ wg0_port }} accept
+              iifname "wg0" ip saddr {{ operator_wg0_ip }} tcp dport 22 accept
+          {% if day0_ssh_source | length > 0 %}
+              # TEMPORARY Day-0 path; remove by re-running without DAY0_SSH_SOURCE.
+              iifname "{{ wan_if }}" ip saddr {{ day0_ssh_source }} tcp dport 22 accept
+          {% endif %}
+              icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+              icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, destination-unreachable, packet-too-big, time-exceeded } accept
+              counter drop
+            }
+            chain forward {
+              type filter hook forward priority filter; policy drop;
+              counter drop
+            }
+            chain output {
+              type filter hook output priority filter; policy accept;
+            }
+          }
+        validate: nft -c -f %s
+      register: nft_file
+
+    - name: nftables loads msp-edge.nft at boot
+      ansible.builtin.copy:
+        dest: /etc/sysconfig/nftables.conf
+        mode: "0600"
+        content: |
+          # Managed by bootstrap-edge.yml
+          include "/etc/nftables/msp-edge.nft"
+
+    - name: Load the filter with a rollback armed
+      when: nft_file.changed
+      block:
+        - name: Arm rollback (flushes the ruleset unless cancelled; forwarding stays off)
+          ansible.builtin.command: >
+            systemd-run --unit=cloud-ref-nft-rollback --on-active={{ nft_rollback_secs }}s
+            /usr/sbin/nft flush ruleset
+          changed_when: true
+
+        - name: Apply
+          ansible.builtin.systemd_service:
+            name: nftables
+            enabled: true
+            state: restarted
+
+    # meta tasks ignore when:, so the reconnect check runs every time (cheap, harmless).
+    - name: Prove a fresh SSH connection still gets in
+      ansible.builtin.meta: reset_connection
+
+    - name: Wait for it
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+
+    - name: Cancel the rollback
+      when: nft_file.changed
+      ansible.builtin.systemd_service:
+        name: cloud-ref-nft-rollback.timer
+        state: stopped
+
+    - name: Actual state (wg0 listening, filter loaded, forwarding off)
+      ansible.builtin.shell: |
+        set -eu
+        [ "$(wg show wg0 listen-port)" = "{{ wg0_port }}" ]
+        wg show wg0 peers | grep -qx '{{ operator_wg_pubkey }}'
+        nft list table inet msp-edge >/dev/null
+        [ "$(sysctl -n net.ipv4.ip_forward)" = "0" ]
+        [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = "1" ]
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Hand the wg0 public key to the workstation config
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../lab/workstation/keys/{{ inventory_hostname }}.wg0.pub"
+        content: "{{ wg0_pub.stdout | trim }}\n"
+        mode: "0644"
+
+  handlers:
+    - name: Restart chronyd
+      ansible.builtin.systemd_service:
+        name: chronyd
+        state: restarted
+        enabled: true

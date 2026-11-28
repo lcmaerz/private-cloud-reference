@@ -13,6 +13,7 @@ Groups: site_<site>, role_<role>, tenant_<tenant>, dataclass_<class>.
 Host vars: ansible_host, ansible_user (ops), cloud_ref (the contract entry), and for hosts
 with a jump an ssh ProxyJump through that host's address. No static hosts.ini (INV-03).
 """
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,18 @@ ANSIBLE_USER = "ops"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 GROUP_PART_RE = re.compile(r"^[a-z0-9_]+$")
 REQUIRED = ("site", "role", "tenant", "data_class", "address", "jump", "vm_id")
+# Plane 2 (wg0). The workstation's single macOS tunnel carries both planes and macOS picks
+# 10.90.253.10 as source on it; edge gateways accept only 10.90.254.10 from the operator,
+# so SSH to wg0 addresses binds that source explicitly.
+WG0_NET = ipaddress.ip_network("10.90.254.0/24")
+OPERATOR_WG0_IP = "10.90.254.10"
+
+
+def on_wg0(address):
+    try:
+        return ipaddress.ip_address(address) in WG0_NET
+    except ValueError:
+        return False
 
 
 def fail(msg):
@@ -83,7 +96,15 @@ def build(contract):
                 fail("host %s jumps through %r, which is not in the contract" % (name, h["jump"]))
             if jump.get("jump") is not None:
                 fail("host %s: jump host %s itself needs a jump; chains are not supported" % (name, h["jump"]))
-            hv["ansible_ssh_common_args"] = "-o ProxyJump=%s@%s" % (ANSIBLE_USER, jump["address"])
+            if on_wg0(jump["address"]):
+                # ProxyJump can't carry BindAddress, so jump with an explicit ProxyCommand.
+                hv["ansible_ssh_common_args"] = (
+                    "-o ProxyCommand=\"ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "
+                    "-b %s -W %%h:%%p %s@%s\"" % (OPERATOR_WG0_IP, ANSIBLE_USER, jump["address"]))
+            else:
+                hv["ansible_ssh_common_args"] = "-o ProxyJump=%s@%s" % (ANSIBLE_USER, jump["address"])
+        elif on_wg0(h["address"]):
+            hv["ansible_ssh_common_args"] = "-o BindAddress=%s" % OPERATOR_WG0_IP
         hostvars[name] = hv
 
     groups["all"] = {"children": sorted(groups)}
