@@ -59,8 +59,19 @@ site_name() {
   esac
 }
 
+# The host is filtered only when the datacenter firewall is on AND the node's host.fw
+# does not say enable: 0 (a missing host.fw or a missing enable line means on).
+host_firewall_active() {
+  command -v pve-firewall >/dev/null 2>&1 || return 1
+  pve-firewall status 2>/dev/null | grep -qi 'status: enabled' || return 1
+  local host_fw
+  host_fw="/etc/pve/nodes/$(hostname -s)/host.fw"
+  [[ -f "$host_fw" ]] || return 0
+  ! sed -n '/^\[OPTIONS\]/,/^\[/p' "$host_fw" | grep -Eq '^[[:space:]]*enable:[[:space:]]*0'
+}
+
 firewall_note() {
-  if command -v pve-firewall >/dev/null 2>&1 && pve-firewall status 2>/dev/null | grep -qi 'status: enabled'; then
+  if host_firewall_active; then
     cat <<EOF
 [WARN] The Proxmox firewall is enabled on this host and will block the tunnel until the
        firewall-split card is done. In the meantime add these lines under [RULES] in
