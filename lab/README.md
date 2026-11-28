@@ -74,3 +74,12 @@ lab/verify/sdn-check.sh site-a
 It reloads host networking once to add `vmbr90`, but refuses if the GUI has pending network
 changes or the running config differs from the file, and puts the file back if host
 addresses or routes move.
+
+## Template (`template` stage, ASM-01)
+
+```
+lab/push-stage.sh site-a template     # signed + checksummed AlmaLinux 10 image -> tmpl-almalinux-10
+lab/verify/template-check.sh site-a
+```
+Downloads about 530 MB on the host. To rebuild from a newer image: `qm destroy <vmid>` on the
+host, then re-run (optionally with `TEMPLATE_IMAGE=<dated file name>`).

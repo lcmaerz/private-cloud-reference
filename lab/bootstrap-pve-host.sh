@@ -10,6 +10,7 @@
 #   bootstrap-pve-host.sh firewall-confirm  Keep the firewall: cancel the pending rollback
 #   bootstrap-pve-host.sh tokens            Token policy, pools, roles, users, tokens, ACLs (INV-02)
 #   bootstrap-pve-host.sh sdn               Guest trunk vmbr90, VLAN zone, tenant VNets, VNet ACLs
+#   bootstrap-pve-host.sh template          AlmaLinux 10 GenericCloud template (ASM-01), signed + verified
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -25,6 +26,8 @@
 #   VM_STORAGE           tokens: storage for kit VM disks (SITE_*_VM_STORAGE)    required for tokens
 #   PROBE_VMID           tokens: probe VM id, default 8150 (site A) / 8250 (site B)
 #   TOKEN_DAYS           tokens: lifetime of new tokens, default 89 (policy max 90)
+#   TEMPLATE_VMID        template: default 8190 (site A) / 8290 (site B)
+#   TEMPLATE_IMAGE       template: pin a dated GenericCloud file name; default: newest dated build
 #
 # wg-oob rollback: systemctl disable --now wg-quick@wg-oob
 # firewall rollback: automatic unless firewall-confirm runs in time; manual:
@@ -57,6 +60,7 @@ usage: bootstrap-pve-host.sh <stage>
   firewall-confirm   Keep the firewall: cancel the pending rollback
   tokens             Token policy, pools, roles, users, privsep tokens, ACLs (needs VM_STORAGE)
   sdn                vmbr90 guest trunk, VLAN zone cloudref, tenant VNets and their ACLs
+  template           AlmaLinux 10 template from a signed, checksummed image (needs VM_STORAGE)
   status             Show what the stages have set up
 EOF
 }
@@ -681,6 +685,131 @@ Check from the workstation: lab/verify/sdn-check.sh $site
 NEXT
 }
 
+# --- template: AlmaLinux 10 GenericCloud template (ASM-01) -----------------------------
+# Picks the image for the host's CPU level (x86-64-v3, else the x86_64_v2 build with CPU
+# type x86-64-v2-AES), downloads a dated build from repo.almalinux.org, verifies CHECKSUM
+# against its detached signature with the pinned AlmaLinux 10 key, checks the sha256, and
+# builds tmpl-almalinux-10 in the cloud-ref-templates pool: q35, virtio-scsi, serial
+# console, guest agent, cloud-init drive, no NIC (clones get theirs from OpenTofu).
+# An existing template with the same VMID and name is left as it is.
+
+ALMA_BASE="https://repo.almalinux.org/almalinux/10/cloud"
+# AlmaLinux OS 10 <packager@almalinux.org>; checked 2026-11-28 against repo.almalinux.org
+# and keys.openpgp.org (same fingerprint from both).
+ALMA_KEY_URL="https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux-10"
+ALMA_KEY_FPR="EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572"
+TEMPLATE_NAME="tmpl-almalinux-10"
+TEMPLATE_IMAGE="${TEMPLATE_IMAGE:-}"
+TEMPLATE_VMID="${TEMPLATE_VMID:-}"
+IMAGE_DIR="/root/cloud-ref/images"
+
+cpu_level() { # -> "x86_64 x86-64-v3" or "x86_64_v2 x86-64-v2-AES" (ASM-01)
+  if /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v3 (supported'; then
+    echo "x86_64 x86-64-v3"
+  elif /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v2 (supported'; then
+    echo "x86_64_v2 x86-64-v2-AES"
+  else
+    die "host CPU supports neither x86-64-v3 nor x86-64-v2: AlmaLinux 10 will not run"
+  fi
+}
+
+fetch_verified_image() { # arch -> prints the verified local image path
+  local arch=$1 base gh sum
+  base="$ALMA_BASE/$arch/images"
+  install -d -m 700 "$IMAGE_DIR"
+  gh=$(mktemp -d)
+  curl -fsSL --max-time 60 -o "$gh/key" "$ALMA_KEY_URL" || die "cannot fetch the AlmaLinux 10 key"
+  curl -fsSL --max-time 60 -o "$gh/CHECKSUM" "$base/CHECKSUM" || die "cannot fetch $base/CHECKSUM"
+  curl -fsSL --max-time 60 -o "$gh/CHECKSUM.asc" "$base/CHECKSUM.asc" || die "cannot fetch $base/CHECKSUM.asc"
+  GNUPGHOME="$gh" gpg --batch --quiet --import "$gh/key" 2>/dev/null
+  [[ "$(GNUPGHOME="$gh" gpg --batch --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')" == "$ALMA_KEY_FPR" ]] \
+    || { rm -rf "$gh"; die "the AlmaLinux 10 key does not have the pinned fingerprint $ALMA_KEY_FPR"; }
+  GNUPGHOME="$gh" gpg --batch --quiet --status-fd 1 --verify "$gh/CHECKSUM.asc" "$gh/CHECKSUM" 2>/dev/null \
+    | grep -q "^\[GNUPG:\] VALIDSIG $ALMA_KEY_FPR" \
+    || { rm -rf "$gh"; die "CHECKSUM is not signed by $ALMA_KEY_FPR"; }
+
+  # Newest dated build unless pinned; never "latest", so the template records what it is.
+  if [[ -z "$TEMPLATE_IMAGE" ]]; then
+    TEMPLATE_IMAGE=$(grep -oE "AlmaLinux-10-GenericCloud-10\.[0-9]+-[0-9]{8}\.[0-9]+\.$arch\.qcow2$" "$gh/CHECKSUM" | sort -V | tail -n 1)
+  fi
+  [[ "$TEMPLATE_IMAGE" =~ ^AlmaLinux-10-GenericCloud-[A-Za-z0-9._-]+\.qcow2$ ]] \
+    || { rm -rf "$gh"; die "no usable image name (got '$TEMPLATE_IMAGE')"; }
+  sum=$(awk -v f="$TEMPLATE_IMAGE" '$2 == f {print $1}' "$gh/CHECKSUM")
+  rm -rf "$gh"
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "$TEMPLATE_IMAGE is not listed in the signed CHECKSUM"
+
+  local img="$IMAGE_DIR/$TEMPLATE_IMAGE"
+  if [[ -f "$img" ]] && [[ "$(sha256sum "$img" | cut -d' ' -f1)" == "$sum" ]]; then
+    log INFO "image already downloaded and verified: $img" >&2
+  else
+    log INFO "downloading $base/$TEMPLATE_IMAGE" >&2
+    curl -fL --retry 3 --max-time 1800 -o "$img.part" "$base/$TEMPLATE_IMAGE" >&2 || die "download failed"
+    [[ "$(sha256sum "$img.part" | cut -d' ' -f1)" == "$sum" ]] \
+      || { rm -f "$img.part"; die "sha256 mismatch for $TEMPLATE_IMAGE"; }
+    mv "$img.part" "$img"
+    log OK "downloaded and verified $TEMPLATE_IMAGE (sha256 $sum, signed CHECKSUM)" >&2
+  fi
+  printf '%s %s\n' "$img" "$sum"
+}
+
+stage_template() {
+  require_root
+  require_pve
+  local site arch cpu range
+  site=$(site_name)
+  case "$site" in
+    site-a) TEMPLATE_VMID=${TEMPLATE_VMID:-8190}; range="8100 8199" ;;
+    site-b) TEMPLATE_VMID=${TEMPLATE_VMID:-8290}; range="8200 8299" ;;
+    *) die "WG_OOB_ADDR must identify the site (10.90.253.1 or .2)" ;;
+  esac
+  [[ "$TEMPLATE_VMID" =~ ^[0-9]+$ ]] && (( TEMPLATE_VMID >= ${range% *} && TEMPLATE_VMID <= ${range#* } )) \
+    || die "TEMPLATE_VMID must be in ${range/ /-} for $site (got '$TEMPLATE_VMID')"
+  [[ -n "$VM_STORAGE" ]] || die "VM_STORAGE is required (SITE_*_VM_STORAGE in .env)"
+  pvesm status --storage "$VM_STORAGE" >/dev/null 2>&1 || die "storage '$VM_STORAGE' does not exist or is inactive"
+  pveum pool list --output-format json | grep -q '"cloud-ref-templates"' || die "pool cloud-ref-templates missing: run the tokens stage first"
+  command -v gpg >/dev/null 2>&1 || die "gpg not found"
+  read -r arch cpu <<< "$(cpu_level)"
+  log INFO "ASM-01: host supports ${cpu%-AES}; using the $arch image, CPU type $cpu"
+
+  if qm config "$TEMPLATE_VMID" >/dev/null 2>&1; then
+    qm config "$TEMPLATE_VMID" | grep -qx "name: $TEMPLATE_NAME" && qm config "$TEMPLATE_VMID" | grep -qx 'template: 1' \
+      || die "VMID $TEMPLATE_VMID is taken by something other than $TEMPLATE_NAME"
+    log INFO "$TEMPLATE_NAME exists as $TEMPLATE_VMID; left as is (destroy it to rebuild)"
+  else
+    local img sum
+    # Command substitution runs in a subshell: its die only ends that, so check the result.
+    read -r img sum <<< "$(fetch_verified_image "$arch")"
+    [[ -n "${img:-}" && -f "$img" && "${sum:-}" =~ ^[0-9a-f]{64}$ ]] || die "image download or verification failed"
+    TEMPLATE_IMAGE=$(basename "$img")
+    qm create "$TEMPLATE_VMID" --name "$TEMPLATE_NAME" --pool cloud-ref-templates \
+      --ostype l26 --machine q35 --cpu "$cpu" --cores 2 --memory 2048 \
+      --scsihw virtio-scsi-single --serial0 socket --vga serial0 --agent enabled=1 \
+      --onboot 0 --tablet 0 \
+      --description "cloud-ref template (template stage). Source: $ALMA_BASE/$arch/images/$TEMPLATE_IMAGE, sha256 $sum, CHECKSUM signed by $ALMA_KEY_FPR. Built $(date -u +%FT%TZ)."
+    qm set "$TEMPLATE_VMID" --scsi0 "$VM_STORAGE:0,import-from=$img,discard=on,iothread=1" >/dev/null
+    qm set "$TEMPLATE_VMID" --ide2 "$VM_STORAGE:cloudinit" --boot order=scsi0 >/dev/null
+    qm template "$TEMPLATE_VMID"
+    log OK "$TEMPLATE_NAME built as $TEMPLATE_VMID from $TEMPLATE_IMAGE"
+  fi
+
+  # Actual state
+  local cfg
+  cfg=$(qm config "$TEMPLATE_VMID")
+  grep -qx 'template: 1' <<< "$cfg" || die "$TEMPLATE_VMID is not a template"
+  grep -qx "cpu: $cpu" <<< "$cfg" || die "$TEMPLATE_VMID CPU type is not $cpu"
+  grep -qE "^scsi0: $VM_STORAGE:" <<< "$cfg" || die "$TEMPLATE_VMID boot disk is not on $VM_STORAGE"
+  grep -qE "^ide2: $VM_STORAGE:.*cloudinit" <<< "$cfg" || die "$TEMPLATE_VMID has no cloud-init drive"
+  ! grep -qE '^net[0-9]+:' <<< "$cfg" || die "$TEMPLATE_VMID has a NIC; clones must get theirs from OpenTofu"
+  pvesh get /pools/cloud-ref-templates --output-format json | grep -q "\"vmid\":$TEMPLATE_VMID" \
+    || die "$TEMPLATE_VMID is not in pool cloud-ref-templates"
+  cat <<NEXT
+[OK] template stage done on $(hostname -s) ($site): $TEMPLATE_NAME = VMID $TEMPLATE_VMID,
+     CPU $cpu, disk on $VM_STORAGE, cloud-init drive, pool cloud-ref-templates
+
+Check from the workstation: lab/verify/template-check.sh $site
+NEXT
+}
+
 stage_status() {
   require_root
   if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
@@ -703,6 +832,7 @@ case "${1:-}" in
   firewall-confirm) stage_firewall_confirm ;;
   tokens) stage_tokens ;;
   sdn) stage_sdn ;;
+  template) stage_template ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;
