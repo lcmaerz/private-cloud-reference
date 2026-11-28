@@ -1,4 +1,4 @@
-# CLAUDE.md: RFC-001 Sovereign Multi-Site Private Cloud (msp-kit)
+# CLAUDE.md: RFC-001 Sovereign Multi-Site Private Cloud (private-cloud-reference)
 
 Handoff for a new Claude Code session. It covers what the project is, every decision made in
 review so far, what is built, and what comes next. Real hostnames, addresses and keys are
@@ -51,9 +51,9 @@ pipeline** (executable drills producing timestamped evidence), compared against 
 conventional manual 3-node PVE + PBS + OPNsense/VyOS + Grafana stack, not just VCF.
 Operating model: **fully managed MSP**; tenants get no SSH, hypervisor or VPN access.
 
-Versioning: architecture = `RFC-001 Rev 1.2.1`; code milestones = `Kit v0.1` (Sprint 1–2
-baseline) and `Kit v0.2` (V-08 restore drill, DMZ ingress, scheduled evidence runner).
-Everything in Kit v0.1 is **Designed**, not implemented, until its tests pass.
+Versioning: architecture = `RFC-001 Rev 1.2.1`; code milestones = `v0.1` (Sprint 1–2
+baseline) and `v0.2` (V-08 restore drill, DMZ ingress, scheduled evidence runner).
+Everything in v0.1 is **Designed**, not implemented, until its tests pass.
 
 ---
 
@@ -108,12 +108,12 @@ VLAN IDs ≤ 251 (`252` vmbr91, `253` wg-oob, `254` wg0).
 | VLAN / CIDR | Site | Hosts |
 | --- | --- | --- |
 | 101 `10.90.101.0/24` | A | `.1` edge-gw-a, `.10` alloy-gw-a, `.11` repo-serve-a, `.12` ca-a, `.13` repo-sync-a |
-| 102 `10.90.102.0/24` | A | DMZ ingress (Kit v0.2) |
+| 102 `10.90.102.0/24` | A | DMZ ingress (v0.2) |
 | 110 `10.90.110.0/24` | A | Tenant A (C3): `.21` tenant-a-app-01, `.250` probe-a-110 |
 | 120 `10.90.120.0/24` | A | Tenant B (C2): `.21` tenant-b-app-01 |
 | 201 `10.90.201.0/24` | B | `.1` edge-gw-b, `.10` obs-core-b, `.12` ca-b |
-| 202 `10.90.202.0/24` | B | DMZ ingress (Kit v0.2) |
-| 210 `10.90.210.0/24` | B | Tenant A DR: `.21` tenant-a-dr-01 (Kit v0.2) |
+| 202 `10.90.202.0/24` | B | DMZ ingress (v0.2) |
+| 210 `10.90.210.0/24` | B | Tenant A DR: `.21` tenant-a-dr-01 (v0.2) |
 
 `vmbr90`: VLAN-aware, no physical NIC, no host IP, IPv6 disabled. Internal DNS
 `*.msp.internal` (and `*.svc.msp.internal` for DR aliases) served non-recursively by `edge-gw-*`.
@@ -242,7 +242,7 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 
 ## 6. Components
 
-### VM inventory (Kit v0.1)
+### VM inventory (v0.1)
 | VM | Site | Network | Role |
 | --- | --- | --- | --- |
 | edge-gw-a | A | vmbr0 + vmbr90 trunk | nftables, `wg0`, DNS, NTP, SSH bastion |
@@ -264,8 +264,8 @@ VMID ranges: Site A 8100–8199, Site B 8200–8299 (validated in Tofu). Final V
 (Sprint 2 adds `up=` delays and service retries).
 
 ### Tokens (PVE)
-- `tofu-tenant@pve!kit`: `/pool/msp-kit`, VM storage, tenant VNets; may never attach `vmbr0`.
-- `tofu-platform@pve!kit`: edge-gw dual-NIC (`vmbr0` + `vmbr90` trunk) only.
+- `tofu-tenant@pve!cloud-ref`: `/pool/cloud-ref`, VM storage, tenant VNets; may never attach `vmbr0`.
+- `tofu-platform@pve!cloud-ref`: edge-gw dual-NIC (`vmbr0` + `vmbr90` trunk) only.
 - probe token: `VM.PowerMgmt` on `probe-a-110` only.
 - Datacenter token policy: expiry required, max 90 d, privsep required. Sprint 2: expiry alert
   at 14 days + `rotate-pve-tokens.yml`.
@@ -309,13 +309,13 @@ from upstream (documented exception).
 - pbs-b: per-tenant namespaces, `DatastoreBackup`-only tokens, **one PBS storage definition per
   tenant per host** with its own client-side key; keys escrowed via paperkey offline outside Site A.
   Lab limitation: pbs-b lives on pve-site-b (root there can wipe it); production adds off-domain
-  immutable copy. RPO 24 h; cross-site RTO ≈ 15 min + dataset size / WAN throughput. V-08 in Kit v0.2.
+  immutable copy. RPO 24 h; cross-site RTO ≈ 15 min + dataset size / WAN throughput. V-08 in v0.2.
 - Host audit: journals → `audit-sink-b` via `systemd-journal-upload`, plain HTTP inside `wg-oob`
   (WireGuard authenticates). `Seal=` (Forward Secure Sealing) on, verification key offline.
   No Grafana apt repo on hypervisors.
 - ISO A.8.15 claim is scoped to tamper resistance against compromised guests/gateways.
 
-### Ingress (Kit v0.2)
+### Ingress (v0.2)
 DMZ VLANs 102/202 with a reverse proxy; C3 tenants use **SNI passthrough** (TLS terminates on the
 tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chain register.
 
@@ -331,7 +331,7 @@ tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chai
 | V-05 | Detection-pipeline canary | auditd watch + yara rule on `/tmp/canary` reach Alertmanager < 60 s (tests the pipeline, not detection quality). |
 | V-06 | Repo + state hygiene | `dnf` via repo-serve-a, zero tenant egress; `.tfstate`/plan are ciphertext. |
 | V-07 | edge-gw-a rebuild | Destroy/rebuild via the **Day-0 temporary SSH path**, new `wg0` key, re-key peers, re-run V-01/V-02; timed. Location-dependent for the home site. |
-| V-08 | PBS restore (Kit v0.2) | Restore latest tenant-a snapshot on Site B, boot isolated, checksums, within RTO. |
+| V-08 | PBS restore (v0.2) | Restore latest tenant-a snapshot on Site B, boot isolated, checksums, within RTO. |
 
 ---
 
@@ -348,7 +348,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
    9001; `GET /nodes/<node>/network`; token without expiry rejected by policy.
    ```
    curl -sk -o /dev/null -w '%{http_code}\n' -X PUT \
-     -H "Authorization: PVEAPIToken=tofu-tenant@pve!kit=$TOFU_TENANT_SECRET" \
+     -H "Authorization: PVEAPIToken=tofu-tenant@pve!cloud-ref=$TOFU_TENANT_SECRET" \
      --data-urlencode 'net1=virtio,bridge=vmbr0' \
      "$PVE/nodes/$PVE_NODE/qemu/$TENANT_A_VMID/config"   # expect 403
    ```
@@ -396,7 +396,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | Path | What it does |
 | --- | --- |
 | `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, checks port/route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (51821). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. |
-| `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. Reads `.env`, copies the bootstrap script to `~/msp-kit/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
+| `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. Reads `.env`, copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
 | `lab/verify/wg-oob-check.sh` | Workstation check (bash 3.2): `site-a\|site-b`. Passes only if `https://10.90.253.x:8006/` returns 200 **and** SSH to the tunnel address answers with `pve-manager/9.*`. Writes `evidence/wg-oob-<site>-<timestamp>.json`. |
 | `lab/workstation/wg-oob.conf.example` | Workstation tunnel template: `10.90.253.10/32`, peer per site with `AllowedIPs` `.1/32` / `.2/32`, keepalive 25. Site B peer commented until its stage runs; `10.90.252.0/24` joins Site B's AllowedIPs once the host plane exists. |
 | `lab/router/mikrotik-wg-oob.rsc.example` | RouterOS 7 dst-nat on the **public address** (works from WAN and LAN) + hairpin masquerade from the LAN for `udp/51821`. |
@@ -437,7 +437,7 @@ Status: shellcheck-clean, failure paths and the exact remote commands tested wit
 
 - **Kanban board:** https://claude.ai/artifact/UReDGdfRECBVkisiGD3ZhJ
   Shared database collection `cards`; one document per card. Fields: `title`, `ref`, `column`
-  (`backlog` | `todo` | `doing` | `done`), `milestone` (`Sprint 1` | `Sprint 2` | `Kit v0.2`), `area`,
+  (`backlog` | `todo` | `doing` | `done`), `milestone` (`Sprint 1` | `Sprint 2` | `v0.2`), `area`,
   `detail`, `order` (number, ascending within a column), `created`, `updated` (ISO).
   Update with the `ArtifactData` tool (`update`, `collection: "cards"`, `doc_id`, pinned `if_version`).
 - **Spike plan doc (Rev 1.2.1 errata, firewall split, test procedures):**
@@ -454,8 +454,8 @@ Status: shellcheck-clean, failure paths and the exact remote commands tested wit
 - **Backlog (Sprint 2):** `site-b-hostplane` (S-01) · `pbs-keys` · `pki-split` (S-02) · `reenroll` ·
   `repo-split` (R-02) · `sec-receivers` · `regex-corpus` (T6) · `v03-v05` · `flush-watchdog` (R-03) ·
   `token-rotation` · `startup-delays`.
-- **Backlog (Kit v0.2):** `dmz-ingress` (S-03) · `v08-restore` · `evidence-runner` (DORA Art. 25).
-- **Done:** `e01-locked` (vmbr91 + audit-sink-b) · `spike-plan`.
+- **Backlog (v0.2):** `dmz-ingress` (S-03) · `v08-restore` · `evidence-runner` (DORA Art. 25).
+- **Done:** `e01-locked` (vmbr91 + audit-sink-b) · `spike-plan` · `naming` (repo `private-cloud-reference`, handle `cloud-ref`).
 
 ---
 
@@ -488,13 +488,13 @@ FSS, apt-cacher-ng instead of `vmbr91` → WAN (keeps `vmbr0` non-forwarding), f
 | --- | --- |
 | S-01 | Resolved (path/keys, E-01) · Accepted (pbs-b co-located on pve-site-b in lab) |
 | S-02 | Resolved (ca-a/ca-b) · Accepted (Site B patches from Site A in lab) |
-| S-03 | Resolved (fully managed model) · Deferred (DMZ to Kit v0.2) |
+| S-03 | Resolved (fully managed model) · Deferred (DMZ to v0.2) |
 | R-01 | Accepted (1 host/site) · Mitigated (pbs-b) · Deferred (V-08) |
 | R-02 | Resolved (repo split, per-tenant receivers, drop set) |
 | R-03 | Resolved · residual manual-flush gap (backlog watchdog) |
 | R-04 | Mitigated (per-tenant certs, loopback backends; gateway-root forge risk documented) |
 | R-05 | Resolved (wg-oob), pending `tailscaled-off` on the lab hosts |
-| T1, T4, T5, T6 | Resolved; scheduled evidence runner deferred to Kit v0.2 |
+| T1, T4, T5, T6 | Resolved; scheduled evidence runner deferred to v0.2 |
 
 Production prerequisites (not lab scope): 3-node clusters per site, remote Tofu state with
 locking + OpenBao/KMS, LUKS/ZFS encryption at rest, WORM log retention, central IdP + per-person

@@ -12,11 +12,11 @@
 /ip firewall nat
 add chain=dstnat dst-address=<PUBLIC_IP> protocol=udp dst-port=51821 \
     action=dst-nat to-addresses=<PVE_LAN_IP> to-ports=51821 \
-    comment="msp-kit: wg-oob to PVE host"
+    comment="cloud-ref: wg-oob to PVE host"
 add chain=srcnat src-address=<LAN_SUBNET> dst-address=<PVE_LAN_IP> protocol=udp dst-port=51821 \
-    action=masquerade comment="msp-kit: wg-oob hairpin from LAN"
+    action=masquerade comment="cloud-ref: wg-oob hairpin from LAN"
 
 # The default firewall already lets dst-nat'ed connections through the forward chain
 # ("defconf: drop all from WAN not DSTNATed"). Only if yours does not:
 # /ip firewall filter add chain=forward action=accept connection-nat-state=dstnat \
-#     protocol=udp dst-port=51821 dst-address=<PVE_LAN_IP> comment="msp-kit: wg-oob"
+#     protocol=udp dst-port=51821 dst-address=<PVE_LAN_IP> comment="cloud-ref: wg-oob"

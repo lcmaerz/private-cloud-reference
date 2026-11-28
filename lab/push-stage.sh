@@ -5,7 +5,7 @@
 #   lab/push-stage.sh site-b status
 #
 # Reads SITE_A_SSH, SITE_B_SSH and OPERATOR_WG_PUBKEY from .env at the repo root.
-# Copies bootstrap-pve-host.sh to ~/msp-kit/ on the host over the existing SSH path
+# Copies bootstrap-pve-host.sh to ~/cloud-ref/ on the host over the existing SSH path
 # (Tailscale today) and runs it as root: directly for root, through sudo otherwise.
 # Written for bash 3.2 so it runs on stock macOS.
 set -eu
@@ -52,9 +52,9 @@ if [ "$stage" = "wg-oob" ]; then
 fi
 
 echo "==> $site ($target): $stage"
-ssh "$target" 'mkdir -p ~/msp-kit && chmod 700 ~/msp-kit'
-scp -q "$here/bootstrap-pve-host.sh" "$target:msp-kit/bootstrap-pve-host.sh"
+ssh "$target" 'mkdir -p ~/cloud-ref && chmod 700 ~/cloud-ref'
+scp -q "$here/bootstrap-pve-host.sh" "$target:cloud-ref/bootstrap-pve-host.sh"
 # -t so sudo can ask for a password.
-ssh -t "$target" "chmod 700 ~/msp-kit/bootstrap-pve-host.sh && \
-  if [ \"\$(id -u)\" -eq 0 ]; then env $vars ~/msp-kit/bootstrap-pve-host.sh $stage; \
-  else sudo env $vars ~/msp-kit/bootstrap-pve-host.sh $stage; fi"
+ssh -t "$target" "chmod 700 ~/cloud-ref/bootstrap-pve-host.sh && \
+  if [ \"\$(id -u)\" -eq 0 ]; then env $vars ~/cloud-ref/bootstrap-pve-host.sh $stage; \
+  else sudo env $vars ~/cloud-ref/bootstrap-pve-host.sh $stage; fi"
