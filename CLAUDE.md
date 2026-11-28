@@ -407,7 +407,15 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 
 Status (2026-11-28): `wg-oob` running on both hosts; `wg-oob-check` passes for both
 (evidence in `evidence/`); handshakes arrive from non-tailnet addresses. `firewall` applied
-and confirmed on both sites. shellcheck not yet run (not installed on the workstation).
+and confirmed on both sites with `FW_TAILSCALE_TEMP=1`. Stages now run over `wg-oob`
+(`SITE_*_SSH` = tunnel addresses).
+
+**`tailscale serve` stays (operator decision, 2026-11-28).** Both hosts publish
+`https://<node>.<tailnet>.ts.net` → `localhost:8006` via `tailscale serve`, and that is kept.
+It is a Tailscale path to `:8006`, so INV-04 is not met on these hosts as long as it exists;
+`FW_TAILSCALE_TEMP=0` would make the serve domains unreachable (they listen on `tailscale0`)
+and must not be used without the operator's go. Open: how INV-04 is scoped for hosts that
+keep `serve` (e.g. a documented exception, or narrowing `tailscale0` to `tcp/443` for `serve`). shellcheck not yet run (not installed on the workstation).
 
 **Lab findings (Site A), not yet acted on:**
 - `pveproxy` was loopback-only behind `tailscale serve` (`https://<node>.<tailnet>.ts.net` →
@@ -525,7 +533,8 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 
 1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
 2. ~~`firewall` stage on both hosts~~ (done 2026-11-28); next: Test 3 steps 1–3 and 5–6 on both.
-3. `tailscaled-off`, then `tokens`, `sdn`, `template` stages.
+3. `tailscaled-off`: open, blocked on the INV-04 scoping decision above (serve domains stay).
+   Meanwhile: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
    path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.
 5. Tests 1 and 2 with evidence JSON; fold results and errata into RFC-001 (`rfc-merge`).

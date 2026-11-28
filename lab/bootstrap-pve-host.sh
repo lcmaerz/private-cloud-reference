@@ -18,7 +18,8 @@
 #   WAN_IF               firewall: WAN-facing interface, default: the default route's device
 #   FW_ROLLBACK_SECS     firewall: seconds until the automatic rollback, default 600
 #   FW_TAILSCALE_TEMP    firewall: 1 (default) keeps tailscale0 and udp/41641 open until
-#                        the tailscaled-off card; 0 drops them
+#                        the tailscaled-off card; 0 drops them, which also makes any
+#                        tailscale serve domain on the host unreachable
 #
 # wg-oob rollback: systemctl disable --now wg-quick@wg-oob
 # firewall rollback: automatic unless firewall-confirm runs in time; manual:
