@@ -7,3 +7,4 @@ lab/router/*.rsc
 lab/workstation/*.conf
 *.key
 .DS_Store
+evidence/

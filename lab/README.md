@@ -29,7 +29,7 @@ UDP port `SITE_*_WG_OOB_PORT` (default `51821`), while Tailscale stays in place 
    ```
    lab/verify/wg-oob-check.sh site-a
    ```
-   Passes only when the API and SSH answer on the tunnel address. Keep the evidence file.
+   Passes only when the API and SSH answer on the tunnel address. It writes a local evidence file under `evidence/` (gitignored).
    The SSH half uses plain `sshd` with key auth (`BatchMode`), not Tailscale SSH: the
    workstation's SSH public key must be in the login user's `authorized_keys` on the host
    (for root on PVE: `/etc/pve/priv/authorized_keys`). Tailscale SSH works without one, so

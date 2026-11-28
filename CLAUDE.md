@@ -13,7 +13,7 @@ review so far, what is built, and what comes next. Real hostnames, addresses and
 - **NG-04:** no real hostnames, public IPs, storage pool names or secrets in Git. Use `.env`
   (gitignored) with a committed `.env.example`. Filled-in router/workstation configs are gitignored.
 - **INV-06:** never accept `systemctl is-active` or Ansible `changed=0` as proof. Every control
-  gets an active check that writes evidence JSON to `evidence/`.
+  gets an active check that writes evidence JSON to `evidence/` (local, gitignored: not committed).
 - Host stages: idempotent, run as root on the PVE host, started from the workstation via
   `lab/push-stage.sh`, and they verify actual state (e.g. `wg show`), not unit state.
 - Workstation scripts must run on stock macOS: **bash 3.2** (no `[[`, assoc arrays, `${x,,}`).
@@ -410,7 +410,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `.gitignore` | `.env`, Tofu state/plans, filled-in `*.rsc` and workstation `*.conf`. |
 
 Status (2026-11-28): `wg-oob` running on both hosts; `wg-oob-check` passes for both
-(evidence in `evidence/`); handshakes arrive from non-tailnet addresses. `firewall` applied
+(evidence in the local, gitignored `evidence/`); handshakes arrive from non-tailnet addresses. `firewall` applied
 and confirmed on both sites with `FW_TAILSCALE_TEMP=1`. Stages now run over `wg-oob`
 (`SITE_*_SSH` = tunnel addresses).
 
@@ -473,7 +473,7 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - `config/inventory/tofu_inventory.py`: reads `tofu output -json topology_contract`, checks
   `schema_version`, builds `site_*`, `role_*`, `tenant_*`, `dataclass_*` groups, adds ProxyJump.
 - `playbooks/bootstrap-edge.yml`, `playbooks/site.yml`, `playbooks/verify-failure-modes.yml`.
-- `evidence/` for drill output.
+- `evidence/` for drill output (local only, gitignored).
 
 ---
 
