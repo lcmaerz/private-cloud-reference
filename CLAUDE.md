@@ -1,7 +1,9 @@
 # CLAUDE.md: RFC-001 Sovereign Multi-Site Private Cloud (private-cloud-reference)
 
 Handoff for a new Claude Code session. It covers what the project is, every decision made in
-review so far, what is built, and what comes next. Real hostnames, addresses and keys are
+review so far, what is built, and what comes next. **The authoritative design is
+[`docs/rfc-001.md`](docs/rfc-001.md) (Rev 1.3).** This file is the working handoff: when the two
+disagree, the RFC wins and this file gets fixed. Real hostnames, addresses and keys are
 **not** in this file (NG-04); they live in the gitignored `.env`.
 
 ---
@@ -51,7 +53,7 @@ pipeline** (executable drills producing timestamped evidence), compared against 
 conventional manual 3-node PVE + PBS + OPNsense/VyOS + Grafana stack, not just VCF.
 Operating model: **fully managed MSP**; tenants get no SSH, hypervisor or VPN access.
 
-Versioning: architecture = `RFC-001 Rev 1.2.1`; code milestones = `v0.1` (Sprint 1–2
+Versioning: architecture = `RFC-001 Rev 1.3` (`docs/rfc-001.md`); code milestones = `v0.1` (Sprint 1–2
 baseline) and `v0.2` (V-08 restore drill, DMZ ingress, scheduled evidence runner).
 Everything in v0.1 is **Designed**, not implemented, until its tests pass.
 
@@ -574,7 +576,7 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `detail`, `order` (number, ascending within a column), `created`, `updated` (ISO).
   Update with the `ArtifactData` tool (`update`, `collection: "cards"`, `doc_id`, pinned `if_version`).
 - **Spike plan doc (Rev 1.2.1 errata, firewall split, test procedures):**
-  https://claude.ai/artifact/VXwF9cBPW3U5zQHGSLBoL9
+  https://claude.ai/artifact/VXwF9cBPW3U5zQHGSLBoL9 (historical; folded into `docs/rfc-001.md` Rev 1.3)
 
 ### Board state at handoff
 - **In progress:** `wg-oob-site-a`: Bring up wg-oob on both hosts (stage written, not yet run).
@@ -671,4 +673,5 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
    path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.
-5. Tests 1 and 2 with evidence JSON; fold results and errata into RFC-001 (`rfc-merge`).
+5. ~~Tests 1 and 2 with evidence JSON; fold results and errata into RFC-001~~ (`rfc-merge`, done
+   2026-11-28: `docs/rfc-001.md` Rev 1.3, findings F-01..F-19, open items in its section 10).
