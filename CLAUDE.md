@@ -407,7 +407,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 
 Status (2026-11-28): `wg-oob` running on both hosts; `wg-oob-check` passes for both
 (evidence in `evidence/`); handshakes arrive from non-tailnet addresses. `firewall` applied
-and confirmed on Site A only. shellcheck not yet run (not installed on the workstation).
+and confirmed on both sites. shellcheck not yet run (not installed on the workstation).
 
 **Lab findings (Site A), not yet acted on:**
 - `pveproxy` was loopback-only behind `tailscale serve` (`https://<node>.<tailnet>.ts.net` →
@@ -418,7 +418,13 @@ and confirmed on Site A only. shellcheck not yet run (not installed on the works
 - The host also runs non-lab guests (VM 104 `mailcow`, bridged on `vmbr0`, own 1:1 public IP).
   Host input rules don't touch it; probe its ports before and after any host firewall change.
 - Site B sits behind the MikroTik on the operator's LAN; reaching it via its
-  public endpoint from the LAN depends on the hairpin rule.
+  public endpoint from the LAN depends on the hairpin rule. Its `:8006`/`:22`/`:3128` were open
+  to the whole LAN; now only `wg-oob` (and Tailscale until `tailscaled-off`).
+- Site B had no `cluster.fw` (datacenter firewall off). VM 100 has `firewall=1` on its NIC but
+  no `enable: 1` in `100.fw`, so its rules stay inactive; enabling that VM's firewall later
+  activates them, and the nftables backend wants the VM restarted first.
+- Same findings as Site A: `vmbr0` forwarding=1 (Tailscale), `rp_filter=2`.
+- The Claude desktop app needs macOS Local Network permission to probe LAN hosts.
 
 ### Running the wg-oob stage
 1. `cp .env.example .env`; set `SITE_A_SSH`, `SITE_B_SSH`.
@@ -518,7 +524,7 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 ## 13. Next steps
 
 1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
-2. `firewall` stage: done on Site A; run on Site B, then Test 3 steps 1–3 and 5–6 on both.
+2. ~~`firewall` stage on both hosts~~ (done 2026-11-28); next: Test 3 steps 1–3 and 5–6 on both.
 3. `tailscaled-off`, then `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
    path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.
