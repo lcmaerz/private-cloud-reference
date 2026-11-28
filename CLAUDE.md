@@ -84,7 +84,8 @@ self-service VPC/IAM APIs, not VM count (OS-layer roles carry over; routing/isol
 `x86-64-v2-AES`). ASM-02 static public IPv4 at both sites, two UDP ports (`51820` guest `wg0`,
 `51821` host `wg-oob`). ASM-03 lab 1 host/site. ASM-04 datastore content types. ASM-05 WAN
 bandwidth > telemetry rate (50–200 KB/s). ASM-06 single-workstation key-person risk (accepted
-in lab). ASM-07 same-jurisdiction sites for C3/C4 data by default.
+in lab). ASM-08 the lab hosts carry the operator's own Tailscale (tailnet membership +
+`tailscale serve` for the UI); accepted lab deviation from INV-04, outside the kit. ASM-07 same-jurisdiction sites for C3/C4 data by default.
 
 ---
 
@@ -410,12 +411,13 @@ Status (2026-11-28): `wg-oob` running on both hosts; `wg-oob-check` passes for b
 and confirmed on both sites with `FW_TAILSCALE_TEMP=1`. Stages now run over `wg-oob`
 (`SITE_*_SSH` = tunnel addresses).
 
-**`tailscale serve` stays (operator decision, 2026-11-28).** Both hosts publish
-`https://<node>.<tailnet>.ts.net` → `localhost:8006` via `tailscale serve`, and that is kept.
-It is a Tailscale path to `:8006`, so INV-04 is not met on these hosts as long as it exists;
-`FW_TAILSCALE_TEMP=0` would make the serve domains unreachable (they listen on `tailscale0`)
-and must not be used without the operator's go. Open: how INV-04 is scoped for hosts that
-keep `serve` (e.g. a documented exception, or narrowing `tailscale0` to `tcp/443` for `serve`). shellcheck not yet run (not installed on the workstation).
+**Tailscale on the lab hosts is the operator's own environment, not part of the kit
+(accepted lab deviation, 2026-11-28).** Both hosts stay on the operator's tailnet and keep
+their `tailscale serve` domains (`https://<node>.<tailnet>.ts.net` → `localhost:8006`).
+The kit neither depends on nor manages it: stages run over `wg-oob`, and the default
+`FW_TAILSCALE_TEMP=1` leaves the tailnet path alone. INV-04 holds for the reference design;
+in the lab it is waived for this pre-existing access path. Don't spend work on it unless asked;
+`FW_TAILSCALE_TEMP=0` breaks the serve domains and needs the operator's go. shellcheck not yet run (not installed on the workstation).
 
 **Lab findings (Site A), not yet acted on:**
 - `pveproxy` was loopback-only behind `tailscale serve` (`https://<node>.<tailnet>.ts.net` →
@@ -520,7 +522,7 @@ FSS, apt-cacher-ng instead of `vmbr91` → WAN (keeps `vmbr0` non-forwarding), f
 | R-02 | Resolved (repo split, per-tenant receivers, drop set) |
 | R-03 | Resolved · residual manual-flush gap (backlog watchdog) |
 | R-04 | Mitigated (per-tenant certs, loopback backends; gateway-root forge risk documented) |
-| R-05 | Resolved (wg-oob), pending `tailscaled-off` on the lab hosts |
+| R-05 | Resolved (wg-oob) · Accepted (lab hosts keep the operator's own Tailscale + `serve`; not part of the kit) |
 | T1, T4, T5, T6 | Resolved; scheduled evidence runner deferred to v0.2 |
 
 Production prerequisites (not lab scope): 3-node clusters per site, remote Tofu state with
@@ -533,8 +535,8 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 
 1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
 2. ~~`firewall` stage on both hosts~~ (done 2026-11-28); next: Test 3 steps 1–3 and 5–6 on both.
-3. `tailscaled-off`: open, blocked on the INV-04 scoping decision above (serve domains stay).
-   Meanwhile: `tokens`, `sdn`, `template` stages.
+3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
+   Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
    path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.
 5. Tests 1 and 2 with evidence JSON; fold results and errata into RFC-001 (`rfc-merge`).
