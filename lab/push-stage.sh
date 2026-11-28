@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -44,7 +44,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status) ;;
+  wg-oob|status|firewall|firewall-confirm) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
@@ -53,6 +53,10 @@ if [ -z "$target" ]; then
 fi
 
 vars="WG_OOB_ADDR=$oob_ip/24 WG_OOB_PORT=$port"
+for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP; do
+  eval "val=\${$v:-}"
+  [ -n "$val" ] && vars="$vars $v=$(printf '%q' "$val")"
+done
 if [ "$stage" = "wg-oob" ]; then
   if [ -z "${OPERATOR_WG_PUBKEY:-}" ]; then
     echo "set OPERATOR_WG_PUBKEY in .env (the workstation's wg-oob public key)" >&2

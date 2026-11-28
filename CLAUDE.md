@@ -395,7 +395,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 
 | Path | What it does |
 | --- | --- |
-| `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, refuses a port already in use (first run and on any port change), checks route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (default 51821, from `SITE_*_WG_OOB_PORT` in `.env`). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. |
+| `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, refuses a port already in use (first run and on any port change), checks route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (default 51821, from `SITE_*_WG_OOB_PORT` in `.env`). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. **`firewall`** (E-01 split): `cluster.fw` (`local_network` alias + `management` IPSet = operator), `host.fw` with `nftables: 1` (WAN `udp/<wg-oob port>`, `:8006`/`:22` from the operator on `wg-oob`, temporary `tailscale0` + `udp/41641` until `tailscaled-off`, `FW_TAILSCALE_TEMP=0` drops them), `pveproxy` on all addresses with `POLICY=deny`, `ALLOW_FROM=127.0.0.1,::1,<operator>`. Refuses to replace an enabled unmanaged `host.fw` or a non-trivial `cluster.fw`. Backs up all three files, arms a transient `cloud-ref-fw-rollback` timer (`FW_ROLLBACK_SECS`, default 600) before changing anything; **`firewall-confirm`** cancels it after the workstation checks pass. |
 | `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. reads `.env` (incl. per-site port), copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
 | `lab/verify/wg-oob-check.sh` | Workstation check (bash 3.2): `site-a\|site-b`. Passes only if `https://10.90.253.x:8006/` returns 200 **and** SSH to the tunnel address answers with `pve-manager/9.*`. Writes `evidence/wg-oob-<site>-<timestamp>.json`. |
 | `lab/workstation/render-wg-oob.sh` | Workstation (bash 3.2): reads `.env`, fetches each host's `wg-oob` public key over SSH, refuses tailnet/placeholder endpoints, writes gitignored `lab/workstation/wg-oob.conf` (no PrivateKey; the app keeps it). |
@@ -405,8 +405,20 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `.env.example` | `SITE_A_SSH`, `SITE_B_SSH`, `OPERATOR_WG_PUBKEY`, optional `SITE_A_WG_OOB_PORT` / `SITE_B_WG_OOB_PORT` (default 51821), `SITE_A_WG_ENDPOINT`, `SITE_B_WG_ENDPOINT` (real public IP:port, never a tailnet address). |
 | `.gitignore` | `.env`, Tofu state/plans, filled-in `*.rsc` and workstation `*.conf`. |
 
-Status: shellcheck-clean, failure paths and the exact remote commands tested with stubbed SSH.
-**Not yet run on a real PVE host.**
+Status (2026-11-28): `wg-oob` running on both hosts; `wg-oob-check` passes for both
+(evidence in `evidence/`); handshakes arrive from non-tailnet addresses. `firewall` applied
+and confirmed on Site A only. shellcheck not yet run (not installed on the workstation).
+
+**Lab findings (Site A), not yet acted on:**
+- `pveproxy` was loopback-only behind `tailscale serve` (`https://<node>.<tailnet>.ts.net` →
+  `localhost:8006`); the firewall stage keeps that path working through `ALLOW_FROM` loopback.
+- `:22` is `dropbear`, `sshd` is on `:2223`; both were public, now closed except `:22` on `wg-oob`.
+- `net.ipv4.conf.vmbr0.forwarding=1` (Tailscale `ts-postrouting` masquerade) and
+  `rp_filter=2` (loose): both conflict with Test 3 step 5 and the spoof check; design finding.
+- The host also runs non-lab guests (VM 104 `mailcow`, bridged on `vmbr0`, own 1:1 public IP).
+  Host input rules don't touch it; probe its ports before and after any host firewall change.
+- Site B sits behind the MikroTik on the operator's LAN; reaching it via its
+  public endpoint from the LAN depends on the hairpin rule.
 
 ### Running the wg-oob stage
 1. `cp .env.example .env`; set `SITE_A_SSH`, `SITE_B_SSH`.
@@ -505,10 +517,8 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 
 ## 13. Next steps
 
-1. Run the `wg-oob` stage on both hosts; MikroTik forward; workstation peers; both checks pass.
-   Move `wg-oob-site-a` to Done with the evidence files.
-2. `firewall` stage in `bootstrap-pve-host.sh`: `cluster.fw` + `host.fw` as above, nftables
-   backend on; then Test 3 steps 1–3 and 5–6.
+1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
+2. `firewall` stage: done on Site A; run on Site B, then Test 3 steps 1–3 and 5–6 on both.
 3. `tailscaled-off`, then `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
    path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.

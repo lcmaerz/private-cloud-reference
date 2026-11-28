@@ -35,6 +35,16 @@ UDP port `SITE_*_WG_OOB_PORT` (default `51821`), while Tailscale stays in place 
    (for root on PVE: `/etc/pve/priv/authorized_keys`). Tailscale SSH works without one, so
    check this before blaming the tunnel.
 
+## Host firewall (`firewall` stage)
+
+```
+lab/push-stage.sh site-a firewall          # applies, arms a 600 s rollback
+lab/verify/wg-oob-check.sh site-a          # plus: Tailscale path, public ports closed
+lab/push-stage.sh site-a firewall-confirm  # keep it
+```
+Without `firewall-confirm` the backup in `/root/cloud-ref/firewall/backup-<ts>/` is restored
+automatically. Check any guests with their own public IPs before and after.
+
 Tailscale is removed or blocked only after this check passes (its own card). To use another port (the stage refuses one already in use), set `SITE_A_WG_OOB_PORT` /
 `SITE_B_WG_OOB_PORT` in `.env` and re-run the stage; then move the router forward, any
 `host.fw` rule and the workstation endpoint to the new port.

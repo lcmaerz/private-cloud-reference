@@ -6,6 +6,8 @@
 # Every stage is idempotent and can be re-run.
 #
 #   bootstrap-pve-host.sh wg-oob   Plane 1 tunnel: wg-oob on udp/$WG_OOB_PORT
+#   bootstrap-pve-host.sh firewall          Host firewall split (E-01) with a timed rollback
+#   bootstrap-pve-host.sh firewall-confirm  Keep the firewall: cancel the pending rollback
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -13,9 +15,14 @@
 #   OPERATOR_WG_PUBKEY   the workstation's wg-oob public key                  required for wg-oob
 #   OPERATOR_WG_IP       default 10.90.253.10
 #   WG_OOB_PORT          default 51821 (ASM-02); push-stage.sh passes SITE_*_WG_OOB_PORT
+#   WAN_IF               firewall: WAN-facing interface, default: the default route's device
+#   FW_ROLLBACK_SECS     firewall: seconds until the automatic rollback, default 600
+#   FW_TAILSCALE_TEMP    firewall: 1 (default) keeps tailscale0 and udp/41641 open until
+#                        the tailscaled-off card; 0 drops them
 #
-# This stage does not touch Tailscale or the Proxmox firewall; both have their own cards.
-# Rollback: systemctl disable --now wg-quick@wg-oob
+# wg-oob rollback: systemctl disable --now wg-quick@wg-oob
+# firewall rollback: automatic unless firewall-confirm runs in time; manual:
+#   bash /root/cloud-ref/firewall/backup-<ts>/rollback.sh
 set -euo pipefail
 
 WG_OOB_IF="wg-oob"
@@ -23,6 +30,11 @@ WG_OOB_PORT="${WG_OOB_PORT:-51821}"
 WG_OOB_ADDR="${WG_OOB_ADDR:-}"
 OPERATOR_WG_PUBKEY="${OPERATOR_WG_PUBKEY:-}"
 OPERATOR_WG_IP="${OPERATOR_WG_IP:-10.90.253.10}"
+FW_ROLLBACK_SECS="${FW_ROLLBACK_SECS:-600}"
+FW_TAILSCALE_TEMP="${FW_TAILSCALE_TEMP:-1}"
+FW_STATE_DIR="/root/cloud-ref/firewall"
+FW_ROLLBACK_UNIT="cloud-ref-fw-rollback"
+FW_MARKER="# Managed by bootstrap-pve-host.sh (stage firewall)"
 WG_DIR="/etc/wireguard"
 KEY_FILE="$WG_DIR/$WG_OOB_IF.key"
 CONF_FILE="$WG_DIR/$WG_OOB_IF.conf"
@@ -34,8 +46,10 @@ usage() {
   cat <<'EOF'
 usage: bootstrap-pve-host.sh <stage>
 
-  wg-oob   Plane 1 tunnel: wg-oob on udp/WG_OOB_PORT, default 51821 (needs WG_OOB_ADDR, OPERATOR_WG_PUBKEY)
-  status   Show what the stages have set up
+  wg-oob             Plane 1 tunnel: wg-oob on udp/WG_OOB_PORT, default 51821 (needs WG_OOB_ADDR, OPERATOR_WG_PUBKEY)
+  firewall           Host firewall split (E-01); rolls back after FW_ROLLBACK_SECS unless confirmed
+  firewall-confirm   Keep the firewall: cancel the pending rollback
+  status             Show what the stages have set up
 EOF
 }
 
@@ -67,6 +81,8 @@ host_firewall_active() {
   local host_fw
   host_fw="/etc/pve/nodes/$(hostname -s)/host.fw"
   [[ -f "$host_fw" ]] || return 0
+  # The firewall stage's own host.fw already carries the wg-oob rules.
+  ! grep -qxF "$FW_MARKER" "$host_fw" || return 1
   ! sed -n '/^\[OPTIONS\]/,/^\[/p' "$host_fw" | grep -Eq '^[[:space:]]*enable:[[:space:]]*0'
 }
 
@@ -188,6 +204,177 @@ that check passes.
 EOF
 }
 
+# --- firewall: host firewall split (Rev 1.2.1, E-01) ----------------------------------
+# PVE's own firewall owns everything addressed to the host. The datacenter-wide built-in
+# management allows are narrowed to the operator (local_network alias + management IPSet),
+# and host.fw accepts only the wg-oob port from the WAN side plus :8006/:22 from the operator
+# on wg-oob. pveproxy listens on all addresses (so localhost consumers keep working) and
+# refuses everyone but loopback and the operator as a second layer.
+#
+# Every apply backs up the three files and arms a transient systemd timer that restores
+# them after FW_ROLLBACK_SECS. Only firewall-confirm, run after the workstation checks pass,
+# cancels it. Files on /etc/pve (pmxcfs) are written with cat, never cp -p or install.
+
+wan_if() { ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'; }
+
+fw_write() { # dest content-file: pmxcfs refuses chmod/chown, so write content only
+  cat "$2" > "$1"
+}
+
+# A file is ours if it carries the marker. Otherwise it may only hold [OPTIONS] with an
+# enable line, or (host.fw) be disabled, so we never silently replace live rules.
+fw_cluster_ok() {
+  [[ -e "$1" ]] || return 0
+  grep -qxF "$FW_MARKER" "$1" && return 0
+  ! grep -vE '^[[:space:]]*(#.*)?$|^\[OPTIONS\][[:space:]]*$|^[[:space:]]*enable:[[:space:]]*[01][[:space:]]*$' "$1" | grep -q .
+}
+fw_host_ok() {
+  [[ -e "$1" ]] || return 0
+  grep -qxF "$FW_MARKER" "$1" && return 0
+  sed -n '/^\[OPTIONS\]/,/^\[/p' "$1" | grep -Eq '^[[:space:]]*enable:[[:space:]]*0'
+}
+
+stage_firewall() {
+  require_root
+  require_pve
+  ip link show "$WG_OOB_IF" >/dev/null 2>&1 || die "$WG_OOB_IF is not up: run the wg-oob stage first"
+  [[ "$(wg show "$WG_OOB_IF" listen-port)" == "$WG_OOB_PORT" ]] \
+    || die "$WG_OOB_IF listens on udp/$(wg show "$WG_OOB_IF" listen-port), not udp/$WG_OOB_PORT: pass the same port as the wg-oob stage"
+  systemctl cat proxmox-firewall.service >/dev/null 2>&1 || die "proxmox-firewall (nftables backend) is not installed"
+  [[ "$FW_ROLLBACK_SECS" =~ ^[0-9]+$ ]] && (( FW_ROLLBACK_SECS >= 60 )) \
+    || die "FW_ROLLBACK_SECS must be at least 60 (got '$FW_ROLLBACK_SECS')"
+  if systemctl is-active --quiet "$FW_ROLLBACK_UNIT.timer"; then
+    die "a rollback is already pending: run firewall-confirm or wait for it to fire"
+  fi
+
+  local wan node cluster_fw host_fw proxy_cfg ts backup tmp
+  wan=${WAN_IF:-$(wan_if)}
+  [[ -n "$wan" ]] && ip link show "$wan" >/dev/null 2>&1 || die "cannot find the WAN interface: set WAN_IF"
+  node=$(hostname -s)
+  [[ -d "/etc/pve/nodes/$node" ]] || die "/etc/pve/nodes/$node not found: node name differs from hostname -s"
+  cluster_fw=/etc/pve/firewall/cluster.fw
+  host_fw=/etc/pve/nodes/$node/host.fw
+  proxy_cfg=/etc/default/pveproxy
+
+  fw_cluster_ok "$cluster_fw" \
+    || die "$cluster_fw has content this stage would replace (aliases, IP sets, groups or rules): merge by hand"
+  fw_host_ok "$host_fw" \
+    || die "$host_fw is enabled and not managed by this stage: merge its rules by hand first"
+
+  # Backup and rollback script first, so the timer can always undo what follows.
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  backup="$FW_STATE_DIR/backup-$ts"
+  install -d -m 700 "$backup"
+  local f name
+  for f in "$cluster_fw" "$host_fw" "$proxy_cfg"; do
+    name=$(basename "$f")
+    if [[ -e "$f" ]]; then cat "$f" > "$backup/$name"; else : > "$backup/$name.absent"; fi
+  done
+  cat > "$backup/rollback.sh" <<ROLLBACK
+#!/bin/bash
+# Restores the files the firewall stage replaced at $ts.
+set -u
+b="$backup"
+restore() { # dest name
+  if [ -e "\$b/\$2" ]; then cat "\$b/\$2" > "\$1"; elif [ -e "\$b/\$2.absent" ]; then rm -f "\$1"; fi
+}
+restore "$cluster_fw" cluster.fw
+restore "$host_fw" host.fw
+restore "$proxy_cfg" pveproxy
+systemctl restart pveproxy
+pve-firewall restart
+systemctl restart proxmox-firewall
+logger -t cloud-ref "firewall stage rolled back to \$b"
+echo "\$b" > "$FW_STATE_DIR/last-rollback"
+ROLLBACK
+  chmod 700 "$backup/rollback.sh"
+  systemctl reset-failed "$FW_ROLLBACK_UNIT.timer" "$FW_ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
+  systemd-run --quiet --unit="$FW_ROLLBACK_UNIT" --on-active="${FW_ROLLBACK_SECS}s" \
+    --timer-property=AccuracySec=1s /bin/bash "$backup/rollback.sh" \
+    || die "could not arm the rollback timer; nothing changed"
+  log OK "rollback armed: fires in ${FW_ROLLBACK_SECS}s unless firewall-confirm runs (backup $backup)"
+
+  if [[ -s "$backup/host.fw" ]] && ! grep -qxF "$FW_MARKER" "$backup/host.fw"; then
+    log INFO "replacing a disabled host.fw; its old content is kept in $backup/host.fw"
+  fi
+
+  tmp=$(mktemp)
+  cat > "$tmp" <<FW
+$FW_MARKER
+[OPTIONS]
+enable: 1
+
+[ALIASES]
+local_network $OPERATOR_WG_IP # operator workstation via wg-oob
+
+[IPSET management]
+$OPERATOR_WG_IP # operator workstation via wg-oob
+FW
+  fw_write "$cluster_fw" "$tmp"
+
+  {
+    printf '%s\n[OPTIONS]\nenable: 1\nnftables: 1\n\n[RULES]\n' "$FW_MARKER"
+    printf 'IN ACCEPT -i %s -p udp -dport %s # wg-oob transport\n' "$wan" "$WG_OOB_PORT"
+    printf 'IN ACCEPT -i %s -source %s -p tcp -dport 8006 # PVE API, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
+    printf 'IN ACCEPT -i %s -source %s -p tcp -dport 22 # SSH, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
+    if [[ "$FW_TAILSCALE_TEMP" == "1" ]]; then
+      printf '# Temporary until the tailscaled-off card (INV-04):\n'
+      printf 'IN ACCEPT -i tailscale0 # tailnet access\n'
+      printf 'IN ACCEPT -i %s -p udp -dport 41641 # tailscale direct connections\n' "$wan"
+    fi
+  } > "$tmp"
+  fw_write "$host_fw" "$tmp"
+
+  # pveproxy: keep any other settings, replace the three this stage owns.
+  {
+    [[ -e "$proxy_cfg" ]] && grep -vE '^[[:space:]]*(LISTEN_IP|POLICY|ALLOW_FROM)=|^# (Managed by bootstrap-pve-host|LISTEN_IP unset)' "$proxy_cfg" || true
+    printf '%s\n# LISTEN_IP unset: listen on all addresses; the host firewall limits who gets through.\n' "$FW_MARKER"
+    printf 'POLICY="deny"\nALLOW_FROM="127.0.0.1,::1,%s"\n' "$OPERATOR_WG_IP"
+  } > "$tmp"
+  install -m 644 "$tmp" "$proxy_cfg"
+  rm -f "$tmp"
+
+  systemctl restart pveproxy
+  pve-firewall restart
+  systemctl restart proxmox-firewall
+
+  # Actual state, not unit state.
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    nft list tables 2>/dev/null | grep -q 'proxmox-firewall' && break
+    sleep 1
+  done
+  nft list tables 2>/dev/null | grep -q 'proxmox-firewall' \
+    || log WARN "no proxmox-firewall nftables table yet; the rollback will fire if checks fail"
+  ss -Htln 'sport = :8006' | grep -Eq '(\*|0\.0\.0\.0|\[::\]):8006' \
+    || log WARN "pveproxy is not listening on all addresses"
+  [[ "$(wg show "$WG_OOB_IF" listen-port)" == "$WG_OOB_PORT" ]] || log WARN "$WG_OOB_IF stopped listening"
+
+  log INFO "nftables tables: $(nft list tables 2>/dev/null | awk '{print $2"/"$3}' | tr '\n' ' ')"
+  cat <<NEXT
+[OK] firewall applied on $node (WAN interface $wan)
+
+Now, from the workstation, within ${FW_ROLLBACK_SECS}s:
+  lab/verify/wg-oob-check.sh $(site_name)
+  and check the Tailscale path still answers. Then keep it with:
+  lab/push-stage.sh $(site_name) firewall-confirm
+If nothing confirms, the backup is restored automatically.
+NEXT
+}
+
+stage_firewall_confirm() {
+  require_root
+  if systemctl is-active --quiet "$FW_ROLLBACK_UNIT.timer"; then
+    systemctl stop "$FW_ROLLBACK_UNIT.timer"
+    systemctl reset-failed "$FW_ROLLBACK_UNIT.timer" "$FW_ROLLBACK_UNIT.service" >/dev/null 2>&1 || true
+    log OK "rollback cancelled; the firewall stays"
+  elif [[ -s "$FW_STATE_DIR/last-rollback" ]]; then
+    die "no rollback pending: the last apply was already rolled back ($(cat "$FW_STATE_DIR/last-rollback"))"
+  else
+    die "no rollback pending"
+  fi
+}
+
 stage_status() {
   require_root
   if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
@@ -198,11 +385,16 @@ stage_status() {
   printf 'wg-quick@%s: %s, %s\n' "$WG_OOB_IF" \
     "$(systemctl is-enabled "wg-quick@$WG_OOB_IF" 2>/dev/null || true)" \
     "$(systemctl is-active "wg-quick@$WG_OOB_IF" 2>/dev/null || true)"
+  if systemctl is-active --quiet "$FW_ROLLBACK_UNIT.timer"; then
+    log WARN "firewall rollback pending: $(systemctl list-timers "$FW_ROLLBACK_UNIT.timer" --no-legend | awk '{print $1, $2, $3, "("$4, $5")"}')"
+  fi
   firewall_note
 }
 
 case "${1:-}" in
   wg-oob) stage_wg_oob ;;
+  firewall) stage_firewall ;;
+  firewall-confirm) stage_firewall_confirm ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;
