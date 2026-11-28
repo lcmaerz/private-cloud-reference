@@ -4,9 +4,13 @@
 #   tofu/run.sh init-passphrase     generate the state passphrase into the Keychain (once)
 #   tofu/run.sh init                tofu init
 #   tofu/run.sh plan -out=spike.tfplan
+#   tofu/run.sh up [apply flags]    two-phase, fail-closed first boot (E-02): apply with
+#                                   power_on=false (VMs stopped, firewalls created), then
+#                                   apply with power_on=true
 #   tofu/run.sh <any tofu command>
 #
 # From .env:      SITE_A_NODE, SITE_A_VM_STORAGE (NG-04: not in Git)
+#                 VM_SSH_PUBKEY_FILE (default ~/.ssh/cloud-ref_ed25519.pub)
 # From Keychain:  cloud-ref-pve   site-a/tofu-tenant@pve!cloud-ref, site-a/tofu-platform@pve!cloud-ref
 #                 cloud-ref-tofu  state-passphrase
 # Secrets reach tofu as TF_VAR_* environment variables of this process only; they are
@@ -64,9 +68,30 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 
+pubkey_file=${VM_SSH_PUBKEY_FILE:-$HOME/.ssh/cloud-ref_ed25519.pub}
+case "${1:-}" in
+  init|validate|fmt|providers|version) TF_VAR_vm_ssh_public_key=${TF_VAR_vm_ssh_public_key:-ssh-ed25519 AAAA-placeholder} ;;
+  *)
+    if [ -f "$pubkey_file" ]; then
+      TF_VAR_vm_ssh_public_key=$(cat "$pubkey_file")
+    else
+      echo "missing VM SSH public key $pubkey_file (ssh-keygen -t ed25519 -f ${pubkey_file%.pub})" >&2
+      exit 1
+    fi ;;
+esac
+export TF_VAR_vm_ssh_public_key
+
 TF_VAR_site_a_node=$SITE_A_NODE
 TF_VAR_site_a_vm_storage=$SITE_A_VM_STORAGE
 export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_platform_token \
   TF_VAR_site_a_node TF_VAR_site_a_vm_storage
+
+if [ "${1:-}" = "up" ]; then
+  shift
+  echo "==> phase 1: VMs stopped, hypervisor firewalls applied (power_on=false)"
+  tofu -chdir="$here" apply -var power_on=false "$@"
+  echo "==> phase 2: start VMs (power_on=true)"
+  exec tofu -chdir="$here" apply -var power_on=true "$@"
+fi
 
 exec tofu -chdir="$here" "$@"
