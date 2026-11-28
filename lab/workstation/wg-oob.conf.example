@@ -1,0 +1,30 @@
+# Operator workstation side of Plane 1 (wg-oob). Never commit the filled-in copy.
+#
+# Easiest on macOS: the WireGuard app (Mac App Store). "Add Empty Tunnel" generates the
+# key pair and keeps the private key in the keychain; copy its public key into
+# OPERATOR_WG_PUBKEY in .env, then paste the lines below under the generated [Interface].
+#
+# With wireguard-tools instead (brew install wireguard-tools):
+#   umask 077; wg genkey | tee wg-oob.key | wg pubkey
+#   and use the key file's content as PrivateKey below.
+
+[Interface]
+# PrivateKey = <generated on this machine>
+Address = 10.90.253.10/32
+# No DNS line: this tunnel carries hypervisor management only.
+
+[Peer]
+# pve-site-a
+PublicKey = <printed by: lab/push-stage.sh site-a wg-oob>
+Endpoint = <SITE_A_PUBLIC_IP>:51821
+AllowedIPs = 10.90.253.1/32
+PersistentKeepalive = 25
+
+# Uncomment once lab/push-stage.sh site-b wg-oob has run.
+# 10.90.252.0/24 joins AllowedIPs once the Site B host plane exists.
+# [Peer]
+# # pve-site-b
+# PublicKey = <printed by: lab/push-stage.sh site-b wg-oob>
+# Endpoint = <SITE_B_PUBLIC_IP>:51821
+# AllowedIPs = 10.90.253.2/32
+# PersistentKeepalive = 25

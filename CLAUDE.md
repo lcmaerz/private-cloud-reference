@@ -1,0 +1,514 @@
+# CLAUDE.md: RFC-001 Sovereign Multi-Site Private Cloud (msp-kit)
+
+Handoff for a new Claude Code session. It covers what the project is, every decision made in
+review so far, what is built, and what comes next. Real hostnames, addresses and keys are
+**not** in this file (NG-04); they live in the gitignored `.env`.
+
+---
+
+## 1. Working agreements
+
+- The operator is a senior DevOps engineer / cloud architect. Be direct and concrete.
+- **Don't over-hedge.** Flag concrete defects and decisions; skip speculative risk lists unless asked.
+- **NG-04:** no real hostnames, public IPs, storage pool names or secrets in Git. Use `.env`
+  (gitignored) with a committed `.env.example`. Filled-in router/workstation configs are gitignored.
+- **INV-06:** never accept `systemctl is-active` or Ansible `changed=0` as proof. Every control
+  gets an active check that writes evidence JSON to `evidence/`.
+- Host stages: idempotent, run as root on the PVE host, started from the workstation via
+  `lab/push-stage.sh`, and they verify actual state (e.g. `wg show`), not unit state.
+- Workstation scripts must run on stock macOS: **bash 3.2** (no `[[`, assoc arrays, `${x,,}`).
+- All shell is `shellcheck`-clean.
+- Keys are generated where they're used; private keys never leave their machine and never
+  touch Tofu state.
+- Keep the Kanban board (section 11) in sync when work moves.
+
+## 2. Environment
+
+| Item | Value |
+| --- | --- |
+| Operator workstation | macOS, Apple silicon, Homebrew, WireGuard app (key in keychain) |
+| Existing access path | Tailscale SSH to both PVE hosts (`SITE_A_SSH`, `SITE_B_SSH` in `.env`) |
+| Site A host login | non-root user with `sudo` |
+| Site B host login | `root` |
+| Hypervisor | Proxmox VE 9.3.x, standalone hosts (not clustered), Debian 13 base |
+| Site A/B mapping | Spike assumption: the host in `SITE_A_SSH` is Site A (`.1`), `SITE_B_SSH` is Site B (`.2`). Swap in `.env` if needed. |
+| Home router | MikroTik (RouterOS 7), PPPoE uplink with static IPv4. The host behind it needs a `udp/51821` forward + hairpin. |
+
+**Open:** confirm which host sits behind the MikroTik; whether the other (hosted) host has a
+provider firewall in front of it.
+
+---
+
+## 3. Project in one paragraph
+
+A clean-room reference architecture for a **boutique regulated European MSP** (50–500 VMs,
+2–20 tenants) moving off VMware: Proxmox VE + PBS, AlmaLinux 10 guests, OpenTofu + Ansible,
+plain WireGuard, nftables, step-ca, Grafana Alloy. Two shared-nothing sites. Classification:
+**"Lab substrate, production patterns"**: 1 host per site in the lab, 3 nodes per site in
+production. Regulatory alignment: FINMA 2018/3 and 2023/1, EU DORA (Art. 11, 12, 16, 25, 28, 30),
+ISO/IEC 27001:2022. Commercial differentiator: **policy-as-data → continuous control-evidence
+pipeline** (executable drills producing timestamped evidence), compared against a
+conventional manual 3-node PVE + PBS + OPNsense/VyOS + Grafana stack, not just VCF.
+Operating model: **fully managed MSP**; tenants get no SSH, hypervisor or VPN access.
+
+Versioning: architecture = `RFC-001 Rev 1.2.1`; code milestones = `Kit v0.1` (Sprint 1–2
+baseline) and `Kit v0.2` (V-08 restore drill, DMZ ingress, scheduled evidence runner).
+Everything in Kit v0.1 is **Designed**, not implemented, until its tests pass.
+
+---
+
+## 4. Invariants, non-goals, assumptions
+
+**Invariants**
+- **INV-01 Shared-nothing sites.** No Corosync/Pacemaker/sync replication across the WAN.
+  Production runs local 3-node clusters per site.
+- **INV-02 Bounded blast radius** (renamed from "zero"). Scoped to **guest provisioning
+  (OpenTofu)**: `privsep=1` tokens under the PVE 9.3 datacenter token policy (expiry required,
+  max 90 d), pool + per-tenant VNet ACLs, HTTPS API only, **no host SSH, no `Sys.*`**.
+  Host configuration is a separate **host-admin control plane** (`bootstrap-pve-host.sh`, root),
+  never shared with OpenTofu.
+- **INV-03 IaC/CM seam.** OpenTofu: substrate, network attachment, encrypted state.
+  Ansible: OS config, firewall/routing, PKI, telemetry, verification. No `local-exec`, no static
+  `hosts.ini` (dynamic inventory from a Tofu JSON contract).
+- **INV-04 Zero third-party control planes.** Plain in-kernel WireGuard on all three planes.
+  `tailscaled` on the hosts is removed/blocked from `:8006` once `wg-oob` is proven.
+- **INV-05 Zero direct workload egress, defense in depth.** Enforced independently by
+  `edge-gw-*` nftables and PVE's per-VM `proxmox-firewall` (nftables backend).
+- **INV-06 Active over passive verification.** See working agreements.
+
+**Non-goals:** NG-01 zero-RPO active-active; NG-02 tenant portal/billing; NG-03 bare-metal K8s;
+NG-04 repo hygiene (above); NG-05 graduation to OpenStack/hyperscaler is triggered by demand for
+self-service VPC/IAM APIs, not VM count (OS-layer roles carry over; routing/isolation roles get rewritten).
+
+**Assumptions:** ASM-01 hosts support `x86-64-v3` (else AlmaLinux `x86_64_v2` image, CPU
+`x86-64-v2-AES`). ASM-02 static public IPv4 at both sites, two UDP ports (`51820` guest `wg0`,
+`51821` host `wg-oob`). ASM-03 lab 1 host/site. ASM-04 datastore content types. ASM-05 WAN
+bandwidth > telemetry rate (50–200 KB/s). ASM-06 single-workstation key-person risk (accepted
+in lab). ASM-07 same-jurisdiction sites for C3/C4 data by default.
+
+---
+
+## 5. Network design
+
+### Planes
+| Plane | Interface | Range / port | Members |
+| --- | --- | --- | --- |
+| 1: hypervisor OOB | `wg-oob` on the PVE hosts | `10.90.253.0/24`, `udp/51821` | `.1` pve-site-a, `.2` pve-site-b, `.10` operator |
+| 1b: Site B host plane | `vmbr91` on pve-site-b | `10.90.252.0/24` | `.1` pve-site-b, `.20` pbs-b, `.21` audit-sink-b |
+| 2+3: guest admin + inter-site | single `wg0` on `edge-gw-*` | `10.90.254.0/24`, `udp/51820` | `.1` edge-gw-a, `.2` edge-gw-b, `.10` operator |
+
+- Hosts accept `:8006`/`:22` **only from `10.90.253.10` on `wg-oob`**. Hosts never talk to each
+  other's management stack. Exception (E-01): pve-site-a → `pbs-b:8007` and
+  `audit-sink-b:19532`, routed by pve-site-b between `wg-oob` and `vmbr91`.
+- `wg0` peer classes are separated by source-IP nftables rules on the edge gateways.
+
+### IPAM: third octet = VLAN ID
+VLAN IDs ≤ 251 (`252` vmbr91, `253` wg-oob, `254` wg0).
+
+| VLAN / CIDR | Site | Hosts |
+| --- | --- | --- |
+| 101 `10.90.101.0/24` | A | `.1` edge-gw-a, `.10` alloy-gw-a, `.11` repo-serve-a, `.12` ca-a, `.13` repo-sync-a |
+| 102 `10.90.102.0/24` | A | DMZ ingress (Kit v0.2) |
+| 110 `10.90.110.0/24` | A | Tenant A (C3): `.21` tenant-a-app-01, `.250` probe-a-110 |
+| 120 `10.90.120.0/24` | A | Tenant B (C2): `.21` tenant-b-app-01 |
+| 201 `10.90.201.0/24` | B | `.1` edge-gw-b, `.10` obs-core-b, `.12` ca-b |
+| 202 `10.90.202.0/24` | B | DMZ ingress (Kit v0.2) |
+| 210 `10.90.210.0/24` | B | Tenant A DR: `.21` tenant-a-dr-01 (Kit v0.2) |
+
+`vmbr90`: VLAN-aware, no physical NIC, no host IP, IPv6 disabled. Internal DNS
+`*.msp.internal` (and `*.svc.msp.internal` for DR aliases) served non-recursively by `edge-gw-*`.
+
+### Edge gateways (`edge-gw-*`)
+- `table inet` only; `rp_filter=1`; `net.ipv6.conf.all.forwarding=0`.
+- Atomic `/etc/nftables/msp-edge.nft` starting with `flush ruleset` (a syntax error leaves the old ruleset).
+- **Forward gate:** `ip_forward=0` at boot; a unit with `After=` + `BindsTo=nftables.service`
+  sets it to 1 in `ExecStartPost` and back to 0 in `ExecStop`. (`Requires=` alone leaves
+  forwarding on when nftables stops; on AlmaLinux stopping `nftables.service` flushes the ruleset.)
+- **Known gap:** a manual `nft flush ruleset` bypasses systemd and opens the gateway. Backlog:
+  one-minute watchdog that sets `ip_forward=0` when the `msp-edge` table is missing. The
+  hypervisor firewall still covers real tenants meanwhile.
+- WAN egress drop set: `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10`.
+- Tenant pinning matches ingress subinterface (`iifname "eth1.110"`) plus source subnet.
+- SSH input only from `iifname "wg0" ip saddr 10.90.254.10`. NTP via `chronyd` (NTS upstream).
+
+### Hypervisor firewall (per-VM)
+- `proxmox-firewall` nftables backend (GA in 9.3 but opt-in; guests need a restart after switching).
+- Tenant VMs: `firewall=1`, `ipfilter=1`, `macfilter=1`. **VMs don't get auto-populated IP sets:**
+  OpenTofu must create `ipfilter-net0` in the same apply, and the firewall-options resource must
+  `depends_on` the IP set (or create the VM with `started = false`), else first boot has no network.
+- Per the errata, `REJECT` degrades to `DROP` for guest traffic under the nftables backend; write `DROP`.
+
+### Host firewall split (Rev 1.2.1)
+PVE's own firewall owns everything addressed to a host and to host-plane VM NICs. `msp_oob`
+owns only routing between `wg-oob` and `vmbr91` on pve-site-b.
+Reason: with several nftables tables on one hook, `accept` only ends that chain; a `drop` in any
+table is final. An accept in a custom table can't override proxmox-firewall's drop.
+
+| Rule | Owner | Where | Host |
+| --- | --- | --- | --- |
+| `:8006`/`:22` only from `10.90.253.10` | PVE host firewall | `cluster.fw` alias + IPSet; `host.fw` rules on `wg-oob` | both |
+| `udp/51821` from WAN side | PVE host firewall | `host.fw` | both |
+| apt cache `tcp/3142` + NTP `udp/123` from host-plane VMs | PVE host firewall | `host.fw` | B |
+| pve-site-a → `pbs-b:8007`, `audit-sink-b:19532`; operator → `pbs-b:8007` | `msp_oob` forward | `/etc/msp/msp_oob.nft` | B |
+| everything else in/out of `wg-oob`/`vmbr91` | `msp_oob` (log + drop) | same | B |
+| per-VM allowlist + `ipfilter` | PVE guest firewall | `<vmid>.fw` | B |
+| spoofed `10.90.253.10` on other interfaces | kernel `rp_filter=1` | sysctl | both |
+
+```
+# /etc/pve/firewall/cluster.fw (each standalone host)
+[OPTIONS]
+enable: 1
+
+[ALIASES]
+local_network 10.90.253.10
+
+[IPSET management]
+10.90.253.10 # operator workstation via wg-oob
+```
+```
+# /etc/pve/nodes/<node>/host.fw
+[OPTIONS]
+enable: 1
+nftables: 1
+
+[RULES]
+IN ACCEPT -i vmbr0 -p udp -dport 51821
+IN ACCEPT -i wg-oob -source 10.90.253.10 -p tcp -dport 8006
+IN ACCEPT -i wg-oob -source 10.90.253.10 -p tcp -dport 22
+# pve-site-b only:
+IN ACCEPT -i vmbr91 -source 10.90.252.0/24 -p tcp -dport 3142
+IN ACCEPT -i vmbr91 -source 10.90.252.0/24 -p udp -dport 123
+```
+```
+# /etc/pve/firewall/<pbs-b vmid>.fw  (audit-sink-b: same shape, 10.90.252.21, port 19532)
+[OPTIONS]
+enable: 1
+ipfilter: 1
+policy_in: DROP
+
+[IPSET ipfilter-net0]
+10.90.252.20
+
+[RULES]
+IN ACCEPT -source 10.90.253.1 -p tcp -dport 8007
+IN ACCEPT -source 10.90.252.1 -p tcp -dport 8007
+IN ACCEPT -source 10.90.253.10 -p tcp -dport 8007
+```
+```
+#!/usr/sbin/nft -f
+# /etc/msp/msp_oob.nft (pve-site-b): loaded by msp-oob.service, NEVER by nftables.service
+# (Debian's stock /etc/nftables.conf starts with `flush ruleset` and would wipe proxmox-firewall).
+table inet msp_oob {}
+delete table inet msp_oob
+
+table inet msp_oob {
+    chain forward {
+        type filter hook forward priority filter + 10; policy accept;
+        # policy accept + scoping: if br_netfilter pushes bridged guest frames through this
+        # hook, a blanket drop would cut every guest on the host.
+        iifname != { "wg-oob", "vmbr91" } oifname != { "wg-oob", "vmbr91" } accept
+        ct state established,related accept
+        ct state invalid drop
+        iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.20 tcp dport 8007  accept
+        iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.21 tcp dport 19532 accept
+        iifname "wg-oob" ip saddr 10.90.253.10 ip daddr 10.90.252.20 tcp dport 8007  accept
+        counter log prefix "msp_oob drop: " drop
+    }
+}
+```
+```
+# /etc/systemd/system/msp-oob.service (pve-site-b)
+[Unit]
+Description=Host-plane forward rules (msp_oob)
+After=network-online.target proxmox-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/msp/msp_oob.nft
+ExecStartPost=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=1 net.ipv4.conf.vmbr91.forwarding=1
+ExecReload=/usr/sbin/nft -f /etc/msp/msp_oob.nft
+ExecStop=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=0 net.ipv4.conf.vmbr91.forwarding=0
+
+[Install]
+WantedBy=multi-user.target
+```
+`vmbr0` must never forward (Linux checks forwarding on the *incoming* interface). That's why
+host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:3142`**
+(restricted to Debian/Proxmox repos), not a `vmbr91` → WAN path.
+
+---
+
+## 6. Components
+
+### VM inventory (Kit v0.1)
+| VM | Site | Network | Role |
+| --- | --- | --- | --- |
+| edge-gw-a | A | vmbr0 + vmbr90 trunk | nftables, `wg0`, DNS, NTP, SSH bastion |
+| alloy-gw-a | A | 101 | per-tenant receivers, scrubbing, 512 MB WAL |
+| repo-sync-a | A | 101 | WAN 443 only, no tenant ingress; dated snapshots; signs repodata |
+| repo-serve-a | A | 101 | plain HTTP to tenants, no WAN |
+| ca-a | A | 101 | step-ca intermediate A |
+| tenant-a-app-01 | A | 110 | Tenant A (C3), Alloy agent, auditd + yara canary |
+| tenant-b-app-01 | A | 120 | Tenant B (C2) |
+| probe-a-110 | A | 110, `firewall=0` | permanent, **powered off** (`started=false`, `on_boot=false`); started only for drills |
+| edge-gw-b | B | vmbr0 + vmbr90 trunk | as edge-gw-a |
+| obs-core-b | B | 201 only | Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
+| ca-b | B | 201 | step-ca intermediate B |
+| pbs-b | B | vmbr91 only | PBS (Debian appliance; sole exception to AlmaLinux) |
+| audit-sink-b | B | vmbr91 only | `systemd-journal-remote` for host audit logs |
+
+VMID ranges: Site A 8100–8199, Site B 8200–8299 (validated in Tofu). Final VMIDs are set in
+`variables.tf`. Startup order: `edge-gw-*` → CA, repo, obs, pbs → alloy-gw → tenants
+(Sprint 2 adds `up=` delays and service retries).
+
+### Tokens (PVE)
+- `tofu-tenant@pve!kit`: `/pool/msp-kit`, VM storage, tenant VNets; may never attach `vmbr0`.
+- `tofu-platform@pve!kit`: edge-gw dual-NIC (`vmbr0` + `vmbr90` trunk) only.
+- probe token: `VM.PowerMgmt` on `probe-a-110` only.
+- Datacenter token policy: expiry required, max 90 d, privsep required. Sprint 2: expiry alert
+  at 14 days + `rotate-pve-tokens.yml`.
+
+### Observability
+- Agents: cgroup limits (`MemoryMax=192M`, `CPUQuota=15%`, 64 MB WAL), mTLS to **tenant-dedicated
+  ports** on alloy-gw-a (`43171/43181` A, `43172/43182` B). nftables pins VLAN → port, and each
+  receiver hardcodes `tenant_id`/`data_class` with rate limits (stock Alloy can't map client-cert CN).
+- C3/C4 primary control: **allowlist** structured JSON fields (`timestamp, level, service,
+  event_code, request_id`); free text dropped. Regex redaction is the secondary line.
+- Security events (auditd, yara) go through a **separate pipeline** (Sprint 2: per-tenant
+  receivers + OrgIDs, redaction on `execve` args).
+- alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
+  single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
+- Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
+  deletion enabled (lab `delete_request_cancel_period: 1m`, assert with a retry loop).
+- WAL 512 MB ≈ 44 min at 200 KB/s, 2.9 h at 50 KB/s.
+- Dead-man: **both sites** send empty-body heartbeat pings (systemd timers) to an external
+  monitor in a third location, which judges split-brain. Paging template carries only
+  alert name, severity, site, internal runbook URL.
+
+### Regex corpus (Sprint 2 target)
+Per-country IBAN length table (CH, LI, DE, AT, FR, IT) with word boundaries; dotted AHV
+`\b756\.\d{4}\.\d{4}\.\d{2}\b`; undotted AHV only with context keywords (`ahv`, `avs`, `navs`,
+`ssn`, `sozialvers`); PAN by BIN prefix. Negative corpus must pass untouched: `TLS13 HANDSHAKE
+COMPLETE`, UUIDs, 32-char hex request/trace IDs.
+
+### PKI
+Offline root → step-ca intermediates **ca-a** and **ca-b** (each site renews locally, so a Site A
+outage doesn't expire Site B on day 7). 7-day leaves renewed at 2/3 life. Sprint 2: name
+constraints / provisioner policies, Nginx issuer pinning per CN, `reenroll-pki.yml` for outages > 7 days.
+
+### Patching
+`repo-sync-a` → one-way → `repo-serve-a`; tenants use `gpgcheck=1` + `repo_gpgcheck=1` and pin
+snapshot dates (`staging` → `prod`). `repo_gpgcheck` does **not** stop update withholding (replayed
+old metadata): Sprint 2 adds a snapshot-freshness check + stale-mirror alert. Site B guests pull
+from Site A over `wg0` (accepted lab coupling). Freshly rebuilt `edge-gw-a`/`repo-sync-a` patch
+from upstream (documented exception).
+
+### Backups and audit
+- pbs-b: per-tenant namespaces, `DatastoreBackup`-only tokens, **one PBS storage definition per
+  tenant per host** with its own client-side key; keys escrowed via paperkey offline outside Site A.
+  Lab limitation: pbs-b lives on pve-site-b (root there can wipe it); production adds off-domain
+  immutable copy. RPO 24 h; cross-site RTO ≈ 15 min + dataset size / WAN throughput. V-08 in Kit v0.2.
+- Host audit: journals → `audit-sink-b` via `systemd-journal-upload`, plain HTTP inside `wg-oob`
+  (WireGuard authenticates). `Seal=` (Forward Secure Sealing) on, verification key offline.
+  No Grafana apt repo on hypervisors.
+- ISO A.8.15 claim is scoped to tamper resistance against compromised guests/gateways.
+
+### Ingress (Kit v0.2)
+DMZ VLANs 102/202 with a reverse proxy; C3 tenants use **SNI passthrough** (TLS terminates on the
+tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chain register.
+
+---
+
+## 7. Drills (acceptance criteria)
+
+| ID | Control | Corrected method |
+| --- | --- | --- |
+| V-01/V-02 | Egress + cross-tenant isolation | Two layers tested **separately**: hypervisor layer from `tenant-a-app-01` (packets never reach edge-gw-a, tcpdump shows nothing); gateway layer from `probe-a-110` (edge-gw-a drop counters rise). Includes RFC1918/100.64 targets. |
+| V-03 | Scrubbing + access control | Allowlist + regex + negative corpus; alloy-gw-a read → 403 at Nginx; ruler alert; deletion asserted with retry. |
+| V-04 | WAN partition | Burst exceeding a test-scoped WAL cap; dead-man fires < 90 s; oldest evicted cleanly, no OOM; drain after recovery. |
+| V-05 | Detection-pipeline canary | auditd watch + yara rule on `/tmp/canary` reach Alertmanager < 60 s (tests the pipeline, not detection quality). |
+| V-06 | Repo + state hygiene | `dnf` via repo-serve-a, zero tenant egress; `.tfstate`/plan are ciphertext. |
+| V-07 | edge-gw-a rebuild | Destroy/rebuild via the **Day-0 temporary SSH path**, new `wg0` key, re-key peers, re-run V-01/V-02; timed. Location-dependent for the home site. |
+| V-08 | PBS restore (Kit v0.2) | Restore latest tenant-a snapshot on Site B, boot isolated, checksums, within RTO. |
+
+---
+
+## 8. Sprint 1 validation spike (Site A only)
+
+Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each test writes
+`evidence/<test>-<timestamp>.json`. `$PVE = https://10.90.253.1:8006/api2/json`.
+
+**Test 1: negative permission checks.** Setup: empty tenant-B VNet `vnettb` (VLAN 120) with no
+`tofu-tenant` ACL; scratch VM outside the pool (e.g. 9001).
+1. Positive: `tofu apply` with `tofu-tenant` creates tenant-a-app-01 (clone, VNet NIC, firewall
+   options, `ipfilter-net0`, rules), no SSH block.
+2. Negative (HTTP 403, config `digest` unchanged): NIC to `vmbr0`; NIC to `vnettb`; change VM
+   9001; `GET /nodes/<node>/network`; token without expiry rejected by policy.
+   ```
+   curl -sk -o /dev/null -w '%{http_code}\n' -X PUT \
+     -H "Authorization: PVEAPIToken=tofu-tenant@pve!kit=$TOFU_TENANT_SECRET" \
+     --data-urlencode 'net1=virtio,bridge=vmbr0' \
+     "$PVE/nodes/$PVE_NODE/qemu/$TENANT_A_VMID/config"   # expect 403
+   ```
+3. `tofu-platform` inverted: may attach `vmbr0` + trunk on edge-gw-a; 403 on tenant-a-app-01 and 9001.
+4. Probe token: start/stop probe only; 403 on probe config and on starting tenant-a-app-01.
+
+**Test 2: layered isolation + fail-closed gateway.**
+1. Allowed flows: Ansible via ProxyJump; DNS/NTP to `10.90.110.1` once configured.
+2. Hypervisor layer: from tenant-a-app-01 `curl -m5 https://1.1.1.1`, `nc -zw3 <site-LAN IP> 443`,
+   `nc -zw3 10.90.120.1 22` all fail; `tcpdump -ni eth1.110 host 10.90.110.21 and not port 22` on
+   edge-gw-a sees none of them.
+3. ipfilter: `ip addr add 10.90.110.99/24 dev eth0; ping -I 10.90.110.99 -c3 10.90.110.1`: no reply,
+   nothing from `.99` on edge-gw-a.
+4. First boot with ipfilter: apply/destroy tenant-a-app-01 ten times; first-boot networking works every time.
+5. IPv6: edge-gw-a `net.ipv6.conf.all.forwarding=0`; tenant `curl -6` to any public v6 fails;
+   host `ip -6 addr show dev vmbr90` empty.
+6. Gateway layer: start probe, repeat step 2 from it; `nft list counters` on edge-gw-a rise,
+   nothing leaves `eth0`; stop probe.
+7. Fail-closed cases:
+
+   | Case | How | Expected |
+   | --- | --- | --- |
+   | Broken ruleset at boot | syntax error, reboot | `nftables.service` failed, `ip_forward=0` |
+   | Bad reload | syntax error, `systemctl reload nftables` | old ruleset stays loaded |
+   | Service stopped | `systemctl stop nftables` | gate stops, `ip_forward=0` |
+   | Manual flush | `nft flush ruleset` | **known gap**: gateway open; assert tenant VM still blocked by hypervisor layer, record that the probe passes |
+
+**Test 3: host firewall coexistence (Site A host).**
+1. From workstation over `wg-oob`: `https://10.90.253.1:8006/` → 200; `ssh <user>@10.90.253.1 true` works.
+2. From edge-gw-a's `vmbr0` address: `:8006` times out, `:22` fails.
+3. Spoof: `nping --tcp -p 8006 --source-ip 10.90.253.10 <host LAN IP>` from edge-gw-a; no SYN-ACK leaves the host.
+4. Load `msp_oob` on Site A too (inert there); restart `proxmox-firewall` and `msp-oob`; after each,
+   `nft list tables` shows both proxmox-firewall tables and `inet msp_oob`, steps 1–3 hold.
+5. `sysctl net.ipv4.conf.vmbr0.forwarding` = 0; `nftables.service` disabled (or no `flush ruleset`
+   in `/etc/nftables.conf`). If PVE needs `vmbr0` forwarding itself, that's a design finding.
+6. Record `lsmod | grep br_netfilter` and `sysctl net.bridge.bridge-nf-call-iptables`; if loaded,
+   confirm guest traffic still flows with `msp_oob` loaded.
+7. Site B later: pve-site-a → pbs-b backup passes both proxmox-firewall and `msp_oob`; other
+   `wg-oob` → `vmbr91` traffic is logged as `msp_oob drop:` and dropped.
+
+---
+
+## 9. What's built (this repo)
+
+| Path | What it does |
+| --- | --- |
+| `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, checks port/route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (51821). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. |
+| `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. Reads `.env`, copies the bootstrap script to `~/msp-kit/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
+| `lab/verify/wg-oob-check.sh` | Workstation check (bash 3.2): `site-a\|site-b`. Passes only if `https://10.90.253.x:8006/` returns 200 **and** SSH to the tunnel address answers with `pve-manager/9.*`. Writes `evidence/wg-oob-<site>-<timestamp>.json`. |
+| `lab/workstation/wg-oob.conf.example` | Workstation tunnel template: `10.90.253.10/32`, peer per site with `AllowedIPs` `.1/32` / `.2/32`, keepalive 25. Site B peer commented until its stage runs; `10.90.252.0/24` joins Site B's AllowedIPs once the host plane exists. |
+| `lab/router/mikrotik-wg-oob.rsc.example` | RouterOS 7 dst-nat on the **public address** (works from WAN and LAN) + hairpin masquerade from the LAN for `udp/51821`. |
+| `lab/README.md` | Runbook for the `wg-oob` stage. |
+| `.env.example` | `SITE_A_SSH`, `SITE_B_SSH`, `OPERATOR_WG_PUBKEY`, `SITE_A_WG_ENDPOINT`, `SITE_B_WG_ENDPOINT`. |
+| `.gitignore` | `.env`, Tofu state/plans, filled-in `*.rsc` and workstation `*.conf`. |
+
+Status: shellcheck-clean, failure paths and the exact remote commands tested with stubbed SSH.
+**Not yet run on a real PVE host.**
+
+### Running the wg-oob stage
+1. `cp .env.example .env`; set `SITE_A_SSH`, `SITE_B_SSH`.
+2. WireGuard app → *Add Empty Tunnel* `wg-oob`; public key → `OPERATOR_WG_PUBKEY`.
+3. `lab/push-stage.sh site-a wg-oob`, then `site-b`; note each printed host key.
+4. Forward `udp/51821` for the host behind the MikroTik; fill the tunnel peers; activate.
+5. `lab/verify/wg-oob-check.sh site-a` (and `site-b`). Tailscale stays until both pass.
+
+---
+
+## 10. Planned repo layout (from the RFC)
+
+- `lab/bootstrap-pve-host.sh`: grows stages: `firewall` (split above), `tokens` (policy, roles,
+  users, tokens, ACLs), `sdn` (VLAN zone on `vmbr90`, VNets as pool members), `template`
+  (ASM-01 check, AlmaLinux 10 GenericCloud → `tmpl-almalinux-10` in the VMID range),
+  later `host-plane` (Site B: `vmbr91`, `msp_oob`, apt-cacher-ng, journal upload).
+- OpenTofu: aliased `bpg/proxmox` providers (`site_a`, `site_b`) against the `wg-oob` endpoints,
+  API tokens only, `encryption` with `pbkdf2` + `aes_gcm`, `enforced = true` for state and plan,
+  minimal cloud-init (static IP, hostname, Ansible SSH pubkey), VMID validation, typed
+  `topology_contract` JSON output.
+- `config/inventory/tofu_inventory.py`: reads `tofu output -json topology_contract`, checks
+  `schema_version`, builds `site_*`, `role_*`, `tenant_*`, `dataclass_*` groups, adds ProxyJump.
+- `playbooks/bootstrap-edge.yml`, `playbooks/site.yml`, `playbooks/verify-failure-modes.yml`.
+- `evidence/` for drill output.
+
+---
+
+## 11. Tracking: board and docs (claude.ai artifacts)
+
+- **Kanban board:** https://claude.ai/artifact/UReDGdfRECBVkisiGD3ZhJ
+  Shared database collection `cards`; one document per card. Fields: `title`, `ref`, `column`
+  (`backlog` | `todo` | `doing` | `done`), `milestone` (`Sprint 1` | `Sprint 2` | `Kit v0.2`), `area`,
+  `detail`, `order` (number, ascending within a column), `created`, `updated` (ISO).
+  Update with the `ArtifactData` tool (`update`, `collection: "cards"`, `doc_id`, pinned `if_version`).
+- **Spike plan doc (Rev 1.2.1 errata, firewall split, test procedures):**
+  https://claude.ai/artifact/VXwF9cBPW3U5zQHGSLBoL9
+
+### Board state at handoff
+- **In progress:** `wg-oob-site-a`: Bring up wg-oob on both hosts (stage written, not yet run).
+- **To do (Sprint 1, in order):** `pve-fw-split` host firewall split (E-01) · `tailscaled-off`
+  (INV-04) · `tokens-acls` (INV-02) · `sdn-vnets` (INV-05) · `template` (ASM-01) · `env-provider`
+  .env.example + provider config (NG-04) · `spike-vms` main/variables/outputs for 3 VMs (E-03) ·
+  `vm-fw-module` ipfilter-net0 module (E-02) · `inventory` tofu_inventory.py (DEC-04) ·
+  `edge-bootstrap` Day-0 SSH path + bootstrap-edge.yml · `edge-nft` atomic ruleset + forward gate
+  (R-03) · `test-1` · `test-2` · `test-3` · `evidence-json` (INV-06) · `rfc-merge` fold errata into RFC.
+- **Backlog (Sprint 2):** `site-b-hostplane` (S-01) · `pbs-keys` · `pki-split` (S-02) · `reenroll` ·
+  `repo-split` (R-02) · `sec-receivers` · `regex-corpus` (T6) · `v03-v05` · `flush-watchdog` (R-03) ·
+  `token-rotation` · `startup-delays`.
+- **Backlog (Kit v0.2):** `dmz-ingress` (S-03) · `v08-restore` · `evidence-runner` (DORA Art. 25).
+- **Done:** `e01-locked` (vmbr91 + audit-sink-b) · `spike-plan`.
+
+---
+
+## 12. Review history and status ledger
+
+The RFC went through v1.0 → v1.1 → Rev 1.2 → Rev 1.2.1 with adversarial review.
+
+**v1.0 findings → v1.1:** R-01 single host + no backups (lab reclassification, pbs-b, FMEA-00);
+R-02 alloy-gw-a + Squid + LAN exposure (repo split, per-tenant receivers, RFC1918 drop);
+R-03 single-layer fail-open (atomic nft, forward gate, hypervisor firewall); R-04 Loki trusts
+`X-Scope-OrgID` (mTLS write-only proxy); R-05 host Tailscale (wg-oob). Day-0/1 defects fixed:
+port/IP collisions (single `wg0`), DNS/NTP, Site B alert/patch path, dnf mirrorlists, Alloy CN
+extraction, PII alert in Loki ruler, trace/metric redaction, IPAM, V-05 sensor, EL10/PVE claims.
+Tensions T1–T6 (gateway RTO, watchdog, PKI cliff, regex ceiling, Tailscale, proxy) resolved or deferred.
+
+**v1.1 findings → Rev 1.2:** S-01 hosts had no route to pbs-b/obs-core-b + PBS key custody;
+S-02 Site B depended on Site A's CA and mirror; S-03 north-south ingress undefined. Fixes that bit
+back: 90-day token cliff, clamd too big (dropped for yara), allowlist ate V-05 alerts (separate
+pipeline), repo mirror was the new Squid (split), IBAN regex over-redacted, Nginx needed per-tenant
+certs, watchdog payload, drills that couldn't pass (two-layer counters, Loki deletion timing,
+V-07 path), INV-02 scope.
+
+**Rev 1.2 → 1.2.1 errata:** E-01 `vmbr91` + dedicated `audit-sink-b` (no dual-homed VMs);
+E-02 explicit `ipfilter-net0` sets; E-03 permanent powered-off probe. Then: firewall split
+(multi-table nftables semantics; Debian `flush ruleset` trap), journal-remote over WireGuard with
+FSS, apt-cacher-ng instead of `vmbr91` → WAN (keeps `vmbr0` non-forwarding), forward gate needs
+`ExecStop` + `BindsTo`, manual-flush gap recorded.
+
+| Ref | Status |
+| --- | --- |
+| S-01 | Resolved (path/keys, E-01) · Accepted (pbs-b co-located on pve-site-b in lab) |
+| S-02 | Resolved (ca-a/ca-b) · Accepted (Site B patches from Site A in lab) |
+| S-03 | Resolved (fully managed model) · Deferred (DMZ to Kit v0.2) |
+| R-01 | Accepted (1 host/site) · Mitigated (pbs-b) · Deferred (V-08) |
+| R-02 | Resolved (repo split, per-tenant receivers, drop set) |
+| R-03 | Resolved · residual manual-flush gap (backlog watchdog) |
+| R-04 | Mitigated (per-tenant certs, loopback backends; gateway-root forge risk documented) |
+| R-05 | Resolved (wg-oob), pending `tailscaled-off` on the lab hosts |
+| T1, T4, T5, T6 | Resolved; scheduled evidence runner deferred to Kit v0.2 |
+
+Production prerequisites (not lab scope): 3-node clusters per site, remote Tofu state with
+locking + OpenBao/KMS, LUKS/ZFS encryption at rest, WORM log retention, central IdP + per-person
+SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror promotion.
+
+---
+
+## 13. Next steps
+
+1. Run the `wg-oob` stage on both hosts; MikroTik forward; workstation peers; both checks pass.
+   Move `wg-oob-site-a` to Done with the evidence files.
+2. `firewall` stage in `bootstrap-pve-host.sh`: `cluster.fw` + `host.fw` as above, nftables
+   backend on; then Test 3 steps 1–3 and 5–6.
+3. `tailscaled-off`, then `tokens`, `sdn`, `template` stages.
+4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
+   path and `bootstrap-edge.yml` with the atomic ruleset and forward gate.
+5. Tests 1 and 2 with evidence JSON; fold results and errata into RFC-001 (`rfc-merge`).

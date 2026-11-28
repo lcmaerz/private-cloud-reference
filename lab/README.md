@@ -1,0 +1,40 @@
+# Lab bootstrap: Plane 1 (`wg-oob`)
+
+Goal: reach each PVE host's API (`:8006`) and SSH over plain WireGuard on `10.90.253.0/24`,
+`udp/51821`, while Tailscale stays in place as the fallback.
+
+| Address | Peer |
+| --- | --- |
+| `10.90.253.1` | `pve-site-a` |
+| `10.90.253.2` | `pve-site-b` |
+| `10.90.253.10` | operator workstation |
+
+## Steps
+
+1. **Workstation key.** In the WireGuard app, *Add Empty Tunnel* named `wg-oob`. Put its
+   public key into `OPERATOR_WG_PUBKEY` in `.env` (copy `.env.example` first).
+2. **Host stage.** From the repo root, over the existing SSH path:
+   ```
+   lab/push-stage.sh site-a wg-oob
+   ```
+   It prints the host's public key. Repeat with `site-b` when ready.
+3. **Port forward.** For a host behind a router, forward `udp/51821` to it
+   (`lab/router/mikrotik-wg-oob.rsc.example`). A host with its own public IP needs nothing,
+   unless the provider runs a firewall in front of it.
+4. **Workstation peer.** Fill the tunnel from `lab/workstation/wg-oob.conf.example` with the
+   host key and endpoint, then activate it.
+5. **Check.**
+   ```
+   lab/verify/wg-oob-check.sh site-a
+   ```
+   Passes only when the API and SSH answer on the tunnel address. Keep the evidence file.
+   The SSH half uses plain `sshd` with key auth (`BatchMode`), not Tailscale SSH: the
+   workstation's SSH public key must be in the login user's `authorized_keys` on the host
+   (for root on PVE: `/etc/pve/priv/authorized_keys`). Tailscale SSH works without one, so
+   check this before blaming the tunnel.
+
+Tailscale is removed or blocked only after this check passes (its own card). The Proxmox
+firewall split is also its own card; if the firewall is already enabled, the host stage
+prints the three rules the tunnel needs in the meantime.
+
+Rollback on a host: `systemctl disable --now wg-quick@wg-oob`.

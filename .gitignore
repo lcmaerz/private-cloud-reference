@@ -1,0 +1,9 @@
+.env
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform/
+lab/router/*.rsc
+lab/workstation/*.conf
+*.key
+.DS_Store
