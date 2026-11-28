@@ -5,14 +5,14 @@
 # lab/push-stage.sh, which passes the settings below as environment variables.
 # Every stage is idempotent and can be re-run.
 #
-#   bootstrap-pve-host.sh wg-oob   Plane 1 tunnel: wg-oob on udp/51821
+#   bootstrap-pve-host.sh wg-oob   Plane 1 tunnel: wg-oob on udp/$WG_OOB_PORT
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
 #   WG_OOB_ADDR          10.90.253.1/24 (site A) or 10.90.253.2/24 (site B)   required for wg-oob
 #   OPERATOR_WG_PUBKEY   the workstation's wg-oob public key                  required for wg-oob
 #   OPERATOR_WG_IP       default 10.90.253.10
-#   WG_OOB_PORT          default 51821
+#   WG_OOB_PORT          default 51821 (ASM-02); push-stage.sh passes SITE_*_WG_OOB_PORT
 #
 # This stage does not touch Tailscale or the Proxmox firewall; both have their own cards.
 # Rollback: systemctl disable --now wg-quick@wg-oob
@@ -34,7 +34,7 @@ usage() {
   cat <<'EOF'
 usage: bootstrap-pve-host.sh <stage>
 
-  wg-oob   Plane 1 tunnel: wg-oob on udp/51821 (needs WG_OOB_ADDR, OPERATOR_WG_PUBKEY)
+  wg-oob   Plane 1 tunnel: wg-oob on udp/WG_OOB_PORT, default 51821 (needs WG_OOB_ADDR, OPERATOR_WG_PUBKEY)
   status   Show what the stages have set up
 EOF
 }
@@ -90,6 +90,8 @@ stage_wg_oob() {
     || die "WG_OOB_ADDR must be 10.90.253.x/24 (got '${WG_OOB_ADDR}')"
   valid_key "$OPERATOR_WG_PUBKEY" \
     || die "OPERATOR_WG_PUBKEY is missing or not a WireGuard public key"
+  [[ "$WG_OOB_PORT" =~ ^[0-9]{1,5}$ ]] && (( WG_OOB_PORT >= 1 && WG_OOB_PORT <= 65535 )) \
+    || die "WG_OOB_PORT must be 1-65535 (got '${WG_OOB_PORT}')"
 
   # The kernel module ships with the PVE kernel; only the userspace tools are needed.
   if ! command -v wg >/dev/null 2>&1; then
@@ -98,11 +100,22 @@ stage_wg_oob() {
   fi
   modprobe wireguard || die "wireguard kernel module not available"
 
-  # First run only: the port must be free and nothing else may route the Plane 1 range.
-  if ! ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
+  # The port must be free unless wg-oob itself already holds it: checked on the first run
+  # and whenever the configured port changes.
+  local current_port=""
+  if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
+    current_port=$(wg show "$WG_OOB_IF" listen-port 2>/dev/null || true)
+  fi
+  if [[ "$current_port" != "$WG_OOB_PORT" ]]; then
     if ss -Hulpn "sport = :$WG_OOB_PORT" | grep -q .; then
-      die "udp/$WG_OOB_PORT is already in use: $(ss -Hulpn "sport = :$WG_OOB_PORT")"
+      die "udp/$WG_OOB_PORT is already in use: $(ss -Hulpn "sport = :$WG_OOB_PORT"); pick another port in .env"
     fi
+    [[ -n "$current_port" ]] \
+      && log INFO "moving $WG_OOB_IF from udp/$current_port to udp/$WG_OOB_PORT: update the router forward, host.fw and workstation endpoint to match"
+  fi
+
+  # First run only: nothing else may route the Plane 1 range.
+  if [[ -z "$current_port" ]]; then
     local covering
     covering=$(ip -4 route show match "$OPERATOR_WG_IP" | grep -v '^default' || true)
     if [[ -n "$covering" ]]; then

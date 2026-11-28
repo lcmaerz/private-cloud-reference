@@ -395,13 +395,13 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 
 | Path | What it does |
 | --- | --- |
-| `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, checks port/route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (51821). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. |
-| `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. Reads `.env`, copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
+| `lab/bootstrap-pve-host.sh` | Host-admin stages, run as root on a PVE 9.x host. **`wg-oob`**: installs `wireguard-tools` if missing, refuses a port already in use (first run and on any port change), checks route conflicts on first run, generates `/etc/wireguard/wg-oob.key` on the host (600), writes `/etc/wireguard/wg-oob.conf` (private key loaded via `PostUp`, so the config holds no secret), enables `wg-quick@wg-oob`, restarts only if config changed, then verifies listen port, public key, operator peer and address. Warns with the three needed `host.fw` lines if the PVE firewall is already enabled. Prints the host public key. **`status`**: `wg show` + unit state. Inputs via env: `WG_OOB_ADDR`, `OPERATOR_WG_PUBKEY`, optional `OPERATOR_WG_IP` (`.10`), `WG_OOB_PORT` (default 51821, from `SITE_*_WG_OOB_PORT` in `.env`). Doesn't touch Tailscale or the firewall. Rollback: `systemctl disable --now wg-quick@wg-oob`. |
+| `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. reads `.env` (incl. per-site port), copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
 | `lab/verify/wg-oob-check.sh` | Workstation check (bash 3.2): `site-a\|site-b`. Passes only if `https://10.90.253.x:8006/` returns 200 **and** SSH to the tunnel address answers with `pve-manager/9.*`. Writes `evidence/wg-oob-<site>-<timestamp>.json`. |
 | `lab/workstation/wg-oob.conf.example` | Workstation tunnel template: `10.90.253.10/32`, peer per site with `AllowedIPs` `.1/32` / `.2/32`, keepalive 25. Site B peer commented until its stage runs; `10.90.252.0/24` joins Site B's AllowedIPs once the host plane exists. |
-| `lab/router/mikrotik-wg-oob.rsc.example` | RouterOS 7 dst-nat on the **public address** (works from WAN and LAN) + hairpin masquerade from the LAN for `udp/51821`. |
+| `lab/router/mikrotik-wg-oob.rsc.example` | RouterOS 7 dst-nat on the **public address** (works from WAN and LAN) + hairpin masquerade from the LAN; public and host port are placeholders. |
 | `lab/README.md` | Runbook for the `wg-oob` stage. |
-| `.env.example` | `SITE_A_SSH`, `SITE_B_SSH`, `OPERATOR_WG_PUBKEY`, `SITE_A_WG_ENDPOINT`, `SITE_B_WG_ENDPOINT`. |
+| `.env.example` | `SITE_A_SSH`, `SITE_B_SSH`, `OPERATOR_WG_PUBKEY`, optional `SITE_A_WG_OOB_PORT` / `SITE_B_WG_OOB_PORT` (default 51821), `SITE_A_WG_ENDPOINT`, `SITE_B_WG_ENDPOINT` (real public IP:port, never a tailnet address). |
 | `.gitignore` | `.env`, Tofu state/plans, filled-in `*.rsc` and workstation `*.conf`. |
 
 Status: shellcheck-clean, failure paths and the exact remote commands tested with stubbed SSH.
@@ -411,7 +411,7 @@ Status: shellcheck-clean, failure paths and the exact remote commands tested wit
 1. `cp .env.example .env`; set `SITE_A_SSH`, `SITE_B_SSH`.
 2. WireGuard app → *Add Empty Tunnel* `wg-oob`; public key → `OPERATOR_WG_PUBKEY`.
 3. `lab/push-stage.sh site-a wg-oob`, then `site-b`; note each printed host key.
-4. Forward `udp/51821` for the host behind the MikroTik; fill the tunnel peers; activate.
+4. Forward the wg-oob port for the host behind the MikroTik; fill the tunnel peers; activate.
 5. `lab/verify/wg-oob-check.sh site-a` (and `site-b`). Tailscale stays until both pass.
 
 ---

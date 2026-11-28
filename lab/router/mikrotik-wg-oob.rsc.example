@@ -1,22 +1,30 @@
-# MikroTik (RouterOS 7): forward wg-oob (udp/51821) to the PVE host behind this router.
+# MikroTik (RouterOS 7): forward wg-oob (UDP) to the PVE host behind this router.
 # Fill in the placeholders, then paste into the terminal or /import the file.
 # The filled-in copy holds real addresses: keep it out of Git.
 #
-#   <PUBLIC_IP>    static IPv4 on the uplink
-#   <PVE_LAN_IP>   the PVE host's LAN address
-#   <LAN_SUBNET>   the LAN, e.g. 192.168.88.0/24
+#   <PUBLIC_IP>     static IPv4 on the uplink
+#   <PUBLIC_PORT>   port reachable from outside: the port in SITE_*_WG_ENDPOINT
+#   <PVE_LAN_IP>    the PVE host's LAN address
+#   <WG_OOB_PORT>   the port wg-oob listens on, on the host: SITE_*_WG_OOB_PORT (default 51821)
+#   <LAN_SUBNET>    the LAN, e.g. 192.168.88.0/24
+#
+# Usually <PUBLIC_PORT> = <WG_OOB_PORT>. They can differ if the public port is taken on
+# the router; WireGuard does not care which port it is reached on.
 #
 # Matching on the public address rather than the WAN interface lets the same rule
 # serve the workstation from outside and, with the hairpin rule, from inside the LAN.
+# Check first that nothing else on the router already uses <PUBLIC_PORT>:
+#   /ip firewall nat print where dst-port=<PUBLIC_PORT>
+#   /interface wireguard print where listen-port=<PUBLIC_PORT>
 
 /ip firewall nat
-add chain=dstnat dst-address=<PUBLIC_IP> protocol=udp dst-port=51821 \
-    action=dst-nat to-addresses=<PVE_LAN_IP> to-ports=51821 \
+add chain=dstnat dst-address=<PUBLIC_IP> protocol=udp dst-port=<PUBLIC_PORT> \
+    action=dst-nat to-addresses=<PVE_LAN_IP> to-ports=<WG_OOB_PORT> \
     comment="cloud-ref: wg-oob to PVE host"
-add chain=srcnat src-address=<LAN_SUBNET> dst-address=<PVE_LAN_IP> protocol=udp dst-port=51821 \
+add chain=srcnat src-address=<LAN_SUBNET> dst-address=<PVE_LAN_IP> protocol=udp dst-port=<WG_OOB_PORT> \
     action=masquerade comment="cloud-ref: wg-oob hairpin from LAN"
 
 # The default firewall already lets dst-nat'ed connections through the forward chain
 # ("defconf: drop all from WAN not DSTNATed"). Only if yours does not:
 # /ip firewall filter add chain=forward action=accept connection-nat-state=dstnat \
-#     protocol=udp dst-port=51821 dst-address=<PVE_LAN_IP> comment="cloud-ref: wg-oob"
+#     protocol=udp dst-port=<WG_OOB_PORT> dst-address=<PVE_LAN_IP> comment="cloud-ref: wg-oob"

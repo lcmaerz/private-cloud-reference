@@ -1,7 +1,7 @@
 # Lab bootstrap: Plane 1 (`wg-oob`)
 
 Goal: reach each PVE host's API (`:8006`) and SSH over plain WireGuard on `10.90.253.0/24`,
-`udp/51821`, while Tailscale stays in place as the fallback.
+UDP port `SITE_*_WG_OOB_PORT` (default `51821`), while Tailscale stays in place as the fallback.
 
 | Address | Peer |
 | --- | --- |
@@ -18,7 +18,7 @@ Goal: reach each PVE host's API (`:8006`) and SSH over plain WireGuard on `10.90
    lab/push-stage.sh site-a wg-oob
    ```
    It prints the host's public key. Repeat with `site-b` when ready.
-3. **Port forward.** For a host behind a router, forward `udp/51821` to it
+3. **Port forward.** For a host behind a router, forward the wg-oob port to it
    (`lab/router/mikrotik-wg-oob.rsc.example`). A host with its own public IP needs nothing,
    unless the provider runs a firewall in front of it.
 4. **Workstation peer.** Fill the tunnel from `lab/workstation/wg-oob.conf.example` with the
@@ -33,7 +33,11 @@ Goal: reach each PVE host's API (`:8006`) and SSH over plain WireGuard on `10.90
    (for root on PVE: `/etc/pve/priv/authorized_keys`). Tailscale SSH works without one, so
    check this before blaming the tunnel.
 
-Tailscale is removed or blocked only after this check passes (its own card). The Proxmox
+Tailscale is removed or blocked only after this check passes (its own card). To use another port (the stage refuses one already in use), set `SITE_A_WG_OOB_PORT` /
+`SITE_B_WG_OOB_PORT` in `.env` and re-run the stage; then move the router forward, any
+`host.fw` rule and the workstation endpoint to the new port.
+
+The Proxmox
 firewall split is also its own card; if the firewall is already enabled, the host stage
 prints the three rules the tunnel needs in the meantime.
 

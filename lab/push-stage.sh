@@ -4,7 +4,8 @@
 #   lab/push-stage.sh site-a wg-oob
 #   lab/push-stage.sh site-b status
 #
-# Reads SITE_A_SSH, SITE_B_SSH and OPERATOR_WG_PUBKEY from .env at the repo root.
+# Reads SITE_A_SSH, SITE_B_SSH, OPERATOR_WG_PUBKEY and the optional
+# SITE_A_WG_OOB_PORT / SITE_B_WG_OOB_PORT (default 51821) from .env at the repo root.
 # Copies bootstrap-pve-host.sh to ~/cloud-ref/ on the host over the existing SSH path
 # (Tailscale today) and runs it as root: directly for root, through sudo otherwise.
 # Written for bash 3.2 so it runs on stock macOS.
@@ -29,10 +30,19 @@ set -a
 set +a
 
 case "$site" in
-  site-a) target=${SITE_A_SSH:-}; var=SITE_A_SSH; oob_ip=10.90.253.1 ;;
-  site-b) target=${SITE_B_SSH:-}; var=SITE_B_SSH; oob_ip=10.90.253.2 ;;
+  site-a) target=${SITE_A_SSH:-}; var=SITE_A_SSH; oob_ip=10.90.253.1
+          port=${SITE_A_WG_OOB_PORT:-51821}; port_var=SITE_A_WG_OOB_PORT ;;
+  site-b) target=${SITE_B_SSH:-}; var=SITE_B_SSH; oob_ip=10.90.253.2
+          port=${SITE_B_WG_OOB_PORT:-51821}; port_var=SITE_B_WG_OOB_PORT ;;
   *) usage ;;
 esac
+case "$port" in
+  ''|*[!0-9]*) echo "$port_var must be a number (got '$port')" >&2; exit 1 ;;
+esac
+if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+  echo "$port_var must be 1-65535 (got $port)" >&2
+  exit 1
+fi
 case "$stage" in
   wg-oob|status) ;;
   *) usage ;;
@@ -42,7 +52,7 @@ if [ -z "$target" ]; then
   exit 1
 fi
 
-vars="WG_OOB_ADDR=$oob_ip/24"
+vars="WG_OOB_ADDR=$oob_ip/24 WG_OOB_PORT=$port"
 if [ "$stage" = "wg-oob" ]; then
   if [ -z "${OPERATOR_WG_PUBKEY:-}" ]; then
     echo "set OPERATOR_WG_PUBKEY in .env (the workstation's wg-oob public key)" >&2

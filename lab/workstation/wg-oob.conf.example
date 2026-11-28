@@ -16,7 +16,7 @@ Address = 10.90.253.10/32
 [Peer]
 # pve-site-a
 PublicKey = <printed by: lab/push-stage.sh site-a wg-oob>
-Endpoint = <SITE_A_PUBLIC_IP>:51821
+Endpoint = <SITE_A_WG_ENDPOINT from .env: public IP:port>
 AllowedIPs = 10.90.253.1/32
 PersistentKeepalive = 25
 
@@ -25,6 +25,6 @@ PersistentKeepalive = 25
 # [Peer]
 # # pve-site-b
 # PublicKey = <printed by: lab/push-stage.sh site-b wg-oob>
-# Endpoint = <SITE_B_PUBLIC_IP>:51821
+# Endpoint = <SITE_B_WG_ENDPOINT from .env: public IP:port>
 # AllowedIPs = 10.90.253.2/32
 # PersistentKeepalive = 25
