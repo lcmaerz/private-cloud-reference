@@ -145,6 +145,7 @@ module "edge_gw_a_wan_firewall" {
 
   node_name     = var.site_a_node
   vm_id         = proxmox_virtual_environment_vm.edge_gw_a.vm_id
+  instance      = proxmox_virtual_environment_vm.edge_gw_a.network_device[0].mac_address
   addresses     = [split("/", var.site_a_edge_wan_address)[0]]
   output_policy = "ACCEPT"
   rules = concat(
@@ -206,6 +207,8 @@ resource "proxmox_virtual_environment_vm" "tenant_a_app_01" {
       }
     }
     dns {
+      # Explicit, or PVE copies the host's search domain (the operator's tailnet) into guests.
+      domain  = "msp.internal"
       servers = [local.tenant_a.gateway]
     }
     user_account {
@@ -221,6 +224,7 @@ module "tenant_a_app_01_firewall" {
 
   node_name = var.site_a_node
   vm_id     = proxmox_virtual_environment_vm.tenant_a_app_01.vm_id
+  instance  = proxmox_virtual_environment_vm.tenant_a_app_01.network_device[0].mac_address
   addresses = ["10.90.110.21"]
   rules = [
     { type = "in", proto = "tcp", dport = "22", source = local.tenant_a.gateway, comment = "SSH via edge-gw-a (Ansible ProxyJump)" },
@@ -284,6 +288,8 @@ resource "proxmox_virtual_environment_vm" "probe_a_110" {
       }
     }
     dns {
+      # Explicit, or PVE copies the host's search domain (the operator's tailnet) into guests.
+      domain  = "msp.internal"
       servers = [local.tenant_a.gateway]
     }
     user_account {

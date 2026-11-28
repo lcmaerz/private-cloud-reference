@@ -136,3 +136,13 @@ lab/verify/test-1.sh site-a           # VM-level write matrix + probe start/stop
 Write probes never change a VM: they carry a wrong digest, so a permitted write fails with
 "checksum mismatch" and a forbidden one with 403. The probe drill really starts and stops
 `probe-a-110`.
+
+## Test 2: layered isolation and fail-closed gateway
+
+```
+lab/verify/test-2.sh site-a isolation      # non-destructive; starts/stops the probe
+lab/verify/test-2.sh site-a fail-closed    # breaks and restores edge-gw-a's firewall, reboots it
+```
+`fail-closed` arms a 10-minute timer on edge-gw-a that restores the ruleset if a case hangs.
+After recreating `probe-a-110`, re-run `lab/push-stage.sh site-a tokens` (PVE drops the probe
+token's VM ACL with the VM) and `ssh-keygen -R 10.90.110.250`.

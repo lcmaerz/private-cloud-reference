@@ -413,6 +413,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/edge-gw.yml` (+ `templates/`, `vars/site-a.yml`) | edge-nft: trunk `eth1` pinned address-free (NM `no-auto-default=*`), VLAN subinterfaces `eth1.<id>` = `10.90.<id>.1/24` (A: 101, 110, 120). Atomic `/etc/nftables/msp-edge.nft` (`flush ruleset` in-file, `nft -c` validated): input policy drop (wg0 transport, SSH from the operator on `wg0`, per VLAN DNS/NTP/ping only to its own `.1` from its own subnet on its own subinterface, counted drops); forward policy drop with named counters `vlan<id>_to_private` / `vlan<id>_to_wan` / `forward_drop` (nothing forwarded yet: INV-05). Forward gate `cloud-ref-forward-gate.service` (`BindsTo=nftables.service`, `ExecStartPre` checks the table, `ExecStop` → `ip_forward=0`). `unbound`: per-VLAN views with only that VLAN's `*.msp.internal` names, `local-zone "." refuse` (non-recursive). `chrony` serves the VLANs via `/etc/chrony.d`. Ruleset loads with a rollback (`systemctl stop nftables`, which also closes the gate) cancelled after a fresh SSH connection. `bootstrap-edge.yml` leaves all of this alone once it is present. |
 | `lab/verify/edge-nft-check.sh` | Gateway: table, gate active + `ip_forward=1`, no rollback pending, VLAN addresses, trunk address-free, unbound on each VLAN. From `tenant-a-app-01` via the gateway jump: own and gateway names resolve, internet and other-tenant names refused, NTP answers. |
 | `lab/verify/test-1.sh` | Test 1, VM level (pre-VM part = `tokens-check.sh`). Write probes carry a wrong digest: PVE checks permissions (incl. bridge access) first, so 403 = forbidden, 500 "checksum mismatch" = permitted and nothing applied; real digests are compared before/after as root. Tenant: own VM + own VNet permitted; `vmbr0`, `vmbr90`, `vnettb`, edge-gw, probe, non-kit VM forbidden. Platform: edge-gw on `vmbr0` + trunk permitted; tenant VNet, tenant VM, non-kit VM forbidden. Probe: start/stop own (really run), config write and starting edge-gw/tenant forbidden. |
+| `lab/verify/test-2.sh` | Test 2. `isolation` (steps 1-3, 5, 6): tenant (hypervisor layer) and probe (gateway layer) try WAN, host public, host management, CGNAT, other tenant's gateway, platform gateway, own gateway SSH, public IPv6; evidence = `msp-edge` named counter deltas + read-only AF_PACKET captures on edge-gw-a (tenant: no frames at the gateway; probe: counters rise, nothing leaves `eth0`); ipfilter spoof with an allowed flow (DNS from `.99` dropped, from `.21` answered). `fail-closed` (step 7): bad reload keeps the old ruleset; stopped service takes gate and forwarding down; manual flush leaves the gate open (known gap) but the tenant stays blocked and probe packets forwarded out `eth0` never reach the host uplink (edge-gw-a's WAN ipfilter); broken ruleset at boot = nftables failed, gate off, `ip_forward=0`. Each case restored; a 10-minute safety timer restores the ruleset if a case hangs. Step 4 (first-boot loop) not implemented yet. |
 | `lab/edge-day0.sh` | `site-a`: runs the playbook against the WAN address with `DAY0_SSH_SOURCE=OPERATOR_PUBLIC_IP` (needs `edge_day0_ssh=true` in Tofu first). `site-a --close`: re-runs it over `wg0` without the Day-0 rule. |
 | `lab/verify/edge-day0-check.sh` | WAN `:22` closed from outside, SSH over `wg0` works, gateway sysctls/`wg0`/`msp-edge` policies, no WAN SSH rule, hypervisor WAN rules = `udp/51820` only. |
 | `tofu/run.sh` | Wrapper (bash 3.2): `up` = apply `power_on=false` then `power_on=true`; `init-passphrase` generates the state passphrase into the Keychain (`cloud-ref-tofu` / `state-passphrase`) without printing it; otherwise exports `TF_VAR_*` from `.env` (`SITE_A_NODE`, `SITE_A_VM_STORAGE`) and the Keychain (tokens, passphrase) and runs `tofu -chdir=tofu`. |
@@ -474,6 +475,29 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - Replacing `/etc/unbound/unbound.conf` drops the stock `chroot: ""`; unbound then chroots and
   fails `Type=notify` (`sd_notify failed /run/systemd/notify`). The template sets it again.
   `/etc/chrony.d` does not exist by default on AlmaLinux 10.
+
+**Lab findings (Test 2):**
+- Destroying a VM in PVE deletes its `/etc/pve/firewall/<vmid>.fw` *and* the ACLs on
+  `/vms/<vmid>`. Consequences: (1) a `-replace` of a VM left OpenTofu believing its firewall
+  still existed, so the new VM would have booted unfiltered (E-02 again); `vm-firewall` now
+  replaces set, rules and options with the VM (`replace_triggered_by` on a `terraform_data`
+  keyed to the NIC MAC; introduced with a targeted apply so live firewalls weren't replaced).
+  (2) Rebuilding the probe removed the probe token's only permission until the `tokens` stage
+  ran again: re-run `tokens` after recreating any VM with a VM-path ACL.
+- A hard stop during cloud-init's first boot left the probe's freshly written
+  `cloud-init-eth0.nmconnection` at 0 bytes (XFS), and cloud-init never rewrites network
+  config for a known instance: the probe had no IPv4 on every later boot. Drills now use ACPI
+  shutdown (`status/shutdown`, `forceStop` after 90 s) and let the guest finish booting first.
+- PVE copies the host's DNS search domain (the operator's tailnet) into guests' cloud-init.
+  `dns.domain = "msp.internal"` is set for tenant-a-app-01 and probe-a-110; edge-gw-a still
+  has the host's (changing cloud-init makes it a new instance with new SSH host keys).
+- Any cloud-init change on a running VM: the provider reboots it, cloud-init sees a new
+  instance and regenerates the SSH host keys; `known_hosts` must be updated
+  (`ssh-keygen -R <address>`). cloud-init also writes the VM's own FQDN to `/etc/hosts`, so
+  DNS checks query the gateway directly instead of using `getent`.
+- With the gateway's ruleset flushed by hand (R-03 known gap) the probe's packets are forwarded
+  out of edge-gw-a's `eth0` but never reach the host uplink: the WAN NIC's hypervisor ipfilter
+  (`185.x` source only) contains the gap. Tenant traffic stays blocked by its own firewall.
 
 **Lab findings (tokens, PVE 9.3):**
 - `GET /nodes/<node>/network` and `GET /cluster/options` answer any authenticated token with
@@ -615,6 +639,8 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    `test-1` (2026-11-28): `tokens-check` (pre-VM) and `test-1.sh` (VM level, 28 checks) pass on
    Site A; all four VM digests unchanged; the probe drill left no Tofu drift. The RFC's
    "token without expiry rejected" case is `tokens-check`'s `policy.*` checks.
+   `test-2` (2026-11-28): isolation 39/39 and fail-closed 34/34 on Site A; all other checks pass
+   afterwards, no drift. Step 4 (ten-cycle first-boot loop) deferred by the operator.
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0

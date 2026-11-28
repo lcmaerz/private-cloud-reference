@@ -18,6 +18,11 @@ variable "addresses" {
   }
 }
 
+variable "instance" {
+  description = "Changes whenever the VM is recreated (e.g. its NIC MAC). PVE deletes <vmid>.fw with the VM, so the firewall must be recreated with it."
+  type        = string
+}
+
 variable "rules" {
   description = "Allow rules. Everything else is dropped by the input/output policies."
   type = list(object({

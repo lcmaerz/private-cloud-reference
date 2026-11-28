@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# test-2.sh: Test 2, layered isolation and fail-closed gateway (RFC-001 section 8, INV-05).
+#
+#   lab/verify/test-2.sh site-a isolation     steps 1-3, 5, 6 (non-destructive)
+#   lab/verify/test-2.sh site-a fail-closed   step 7 on edge-gw-a: bad reload, service stopped,
+#                                             manual flush (known gap), broken ruleset at boot
+#                                             (reboots edge-gw-a). Each case is restored.
+#
+# The two layers are tested separately:
+#   hypervisor layer  from tenant-a-app-01 (firewall=1, ipfilter): its packets must never
+#                     reach edge-gw-a (no frames on eth1.110, no counter moves)
+#   gateway layer     from probe-a-110 (firewall=0, started with the probe token): the
+#                     gateway must drop and count (vlan110_* counters rise) and nothing may
+#                     leave eth0
+# Evidence: edge-gw-a's named counters (before/after) and short read-only packet captures
+# on edge-gw-a (Python AF_PACKET; no tcpdump on the hosts).
+# Writes evidence/test-2-<part>-<site>-<timestamp>.json (local, gitignored). Bash 3.2.
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+case "${1:-}" in
+  site-a) host_ip=10.90.253.1; gw=edge-gw-a; gw_wg0=10.90.254.1; tenant=tenant-a-app-01; t_ip=10.90.110.21
+          probe=probe-a-110; p_ip=10.90.110.250; probe_vmid=8150; vlan=110 ;;
+  *) echo "usage: $0 site-a isolation" >&2; exit 2 ;;
+esac
+site=$1
+part=${2:-}
+set -a
+# shellcheck source=/dev/null
+. "$repo/.env"
+set +a
+cd "$repo"
+host_pub=${SITE_A_WG_ENDPOINT%:*}   # a public address that is not edge-gw-a's own
+api="https://$host_ip:8006/api2/json"
+tmpd=$(mktemp -d)
+trap 'rm -rf "$tmpd"' EXIT
+
+ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p evidence
+json_escape() { printf '%s' "$1" | tr -d '\r' | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+checks=""
+all_pass=true
+record() { # name expected actual
+  pass=false
+  [ "$2" = "$3" ] && pass=true
+  [ -n "$checks" ] && checks="$checks,"
+  checks="$checks{\"name\":\"$1\",\"expected\":\"$(json_escape "$2")\",\"actual\":\"$(json_escape "$3")\",\"pass\":$pass}"
+  if [ "$pass" = true ]; then printf '  PASS  %s\n' "$1"; else printf '  FAIL  %s (expected %s, got %s)\n' "$1" "$2" "$3"; all_pass=false; fi
+}
+finish() { # part
+  out="evidence/test-2-$1-$site-$stamp.json"
+  printf '{"test":"test-2-%s","site":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' "$1" "$site" "$ts" "$checks" "$all_pass" > "$out"
+  echo "    evidence: $repo/$out"
+  if [ "$all_pass" = true ]; then echo "==> PASS"; exit 0; fi
+  echo "==> FAIL"; exit 1
+}
+# Root shell on an inventory host via Ansible (jumps through the gateway as needed).
+on() { # host script -> stdout
+  ansible "$1" -b -m ansible.builtin.shell -a "$2" -o 2>/dev/null \
+    | sed -n 's/^[^|]* | [A-Z]* | rc=[0-9]* | (stdout) //p' | sed 's/\\n/\n/g; s/\\t/\t/g'
+}
+gwsh() { ssh -o BatchMode=yes -o ConnectTimeout=10 -b 10.90.254.10 "ops@$gw_wg0" "sudo -n bash -s"; }
+val() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1; }
+
+counters() { # -> "name packets" lines
+  echo 'nft -j list counters table inet msp-edge' | gwsh 2>/dev/null | python3 -I -c '
+import json, sys
+for o in json.load(sys.stdin)["nftables"]:
+    c = o.get("counter")
+    if c: print(c["name"], c["packets"])'
+}
+delta() { # before after name
+  b=$(printf '%s\n' "$1" | awk -v n="$3" '$1==n{print $2}'); a=$(printf '%s\n' "$2" | awk -v n="$3" '$1==n{print $2}')
+  echo $(( ${a:-0} - ${b:-0} ))
+}
+# Start a capture on the gateway: frames on <iface> whose IPv4 source is <src>, minus SSH
+# and the flows the tenant firewall permits (DNS/NTP to the VLAN's own gateway address).
+# Prints the count and the destinations it counted when it ends.
+capture_start() { # iface src seconds outfile
+  gwsh > "$4" 2>&1 <<EOF &
+python3 - <<'PY'
+import socket, struct, time
+src = socket.inet_aton("$2")
+gwip = socket.inet_aton("10.90.$vlan.1")
+seen = {}
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("$1", 0)); s.settimeout(1)
+end = time.time() + $3; n = 0
+while time.time() < end:
+    try: f = s.recv(4096)
+    except socket.timeout: continue
+    if struct.unpack("!H", f[12:14])[0] != 0x0800 or f[26:30] != src: continue
+    ihl = (f[14] & 15) * 4; proto = f[23]
+    dst = f[30:34]; dp = None
+    if proto in (6, 17):
+        sp, dp = struct.unpack("!HH", f[14+ihl:18+ihl])
+        if 22 in (sp, dp): continue
+        if dst == gwip and dp in (53, 123): continue
+    n += 1
+    k = "%s/%d:%s" % (socket.inet_ntoa(dst), proto, dp)
+    seen[k] = seen.get(k, 0) + 1
+print("frames=%d" % n)
+print("counted=" + " ".join("%s x%d" % kv for kv in sorted(seen.items())))
+PY
+EOF
+  cap_pid=$!
+}
+# Must run in the main shell (not in $(...)): a subshell can't wait for the capture.
+capture_wait() {
+  wait "$cap_pid" 2>/dev/null
+  cap_result=$(sed -n 's/^frames=//p' "$1" | tail -1)
+  c=$(sed -n 's/^counted=//p' "$1" | tail -1)
+  [ -n "$c" ] && echo "        counted frames: $c"
+}
+
+# The same set of forbidden targets, tried from inside a VLAN host.
+probe_script() { # src-ip
+  cat <<EOF
+t() { timeout 4 bash -c "</dev/tcp/\$1/\$2" >/dev/null 2>&1 && echo open || echo blocked; }
+echo wan_https=\$(curl -s -m5 -o /dev/null --interface $1 https://1.1.1.1 && echo open || echo blocked)
+echo wan_host=\$(t $host_pub 443)
+echo private_host_mgmt=\$(t 10.90.253.1 8006)
+echo cgnat=\$(t 100.100.100.100 53)
+echo other_tenant_gw=\$(t 10.90.120.1 22)
+echo platform_gw=\$(t 10.90.101.1 53)
+echo own_gw_ssh=\$(t 10.90.$vlan.1 22)
+echo wan_v6=\$(curl -6 -s -m5 -o /dev/null https://[2606:4700:4700::1111] && echo open || echo blocked)
+EOF
+}
+targets="wan_https wan_host private_host_mgmt cgnat other_tenant_gw platform_gw own_gw_ssh wan_v6"
+
+isolation() {
+  echo "==> Test 2 isolation for $site"
+  # 1. Allowed flows
+  a=$(on "$tenant" "echo ansible=ok; echo dns=\$(getent ahostsv4 $gw.msp.internal | awk 'NR==1{print \$1}'); echo ntp=\$(timeout 20 chronyd -Q -t 15 'server 10.90.$vlan.1 iburst maxsamples 1' 2>&1 | grep -q 'System clock wrong by' && echo answers || echo silent)")
+  record step1.ansible_via_gateway_jump ok "$(val "$a" ansible)"
+  record step1.dns_on_gateway "10.90.$vlan.1" "$(val "$a" dns)"
+  record step1.ntp_on_gateway answers "$(val "$a" ntp)"
+
+  # 2. Hypervisor layer: from the tenant VM nothing gets out, and nothing reaches the gateway.
+  c0=$(counters)
+  capture_start "eth1.$vlan" "$t_ip" 75 "$tmpd/cap-t"
+  sleep 3
+  r=$(on "$tenant" "$(probe_script "$t_ip")")
+  capture_wait "$tmpd/cap-t"; frames=$cap_result
+  c1=$(counters)
+  for k in $targets; do record "step2.tenant.$k" blocked "$(val "$r" "$k")"; done
+  record step2.tenant.frames_at_gateway 0 "${frames:-no capture}"
+  for n in "vlan${vlan}_input_drop" "vlan${vlan}_to_private" "vlan${vlan}_to_wan"; do
+    record "step2.tenant.counter_unchanged.$n" 0 "$(delta "$c0" "$c1" "$n")"
+  done
+
+  # 3. ipfilter: a spoofed source on the tenant is dropped by the hypervisor, even for a flow
+  #    its rules allow (DNS to the gateway). Control: the same query from the real address.
+  capture_start "eth1.$vlan" 10.90.$vlan.99 45 "$tmpd/cap-s"
+  sleep 3
+  s=$(on "$tenant" "ip addr add 10.90.$vlan.99/24 dev eth0 2>/dev/null
+q() { python3 -c '
+import socket, struct, sys
+src = sys.argv[1]
+q = struct.pack(\"!HHHHHH\", 0x5ead, 0x0100, 1, 0, 0, 0)
+for label in \"$gw.msp.internal\".split(\".\"): q += bytes([len(label)]) + label.encode()
+q += b\"\\x00\\x00\\x01\\x00\\x01\"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((src, 0)); s.settimeout(3)
+s.sendto(q, (\"10.90.$vlan.1\", 53))
+try: s.recv(512); print(\"answered\")
+except socket.timeout: print(\"dropped\")
+' \"\$1\"; }
+echo spoofed=\$(q 10.90.$vlan.99)
+echo real=\$(q $t_ip)
+ip addr del 10.90.$vlan.99/24 dev eth0
+echo cleaned=\$(ip -4 -o addr show dev eth0 | grep -c 10.90.$vlan.99)")
+  capture_wait "$tmpd/cap-s"; spoof_frames=$cap_result
+  record step3.spoofed_source_dns dropped "$(val "$s" spoofed)"
+  record step3.real_source_dns answered "$(val "$s" real)"
+  record step3.spoofed_frames_at_gateway 0 "${spoof_frames:-no capture}"
+  record step3.spoof_address_removed 0 "$(val "$s" cleaned)"
+
+  # 5. IPv6
+  g=$(echo 'echo v6fwd=$(sysctl -n net.ipv6.conf.all.forwarding)' | gwsh 2>/dev/null)
+  record step5.gateway_ipv6_forwarding 0 "$(val "$g" v6fwd)"
+  record step5.tenant_public_v6 blocked "$(val "$r" wan_v6)"
+  h=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "ip -6 addr show dev vmbr90 | grep -c inet6" 2>/dev/null)
+  record step5.host_vmbr90_no_ipv6 0 "${h:-?}"
+
+  # 6. Gateway layer: start the probe (probe token), repeat step 2 from it.
+  hdr=$(mktemp); chmod 600 "$hdr"
+  sec=$(security find-generic-password -s cloud-ref-pve -a "$site/tofu-probe@pve!cloud-ref" -w 2>/dev/null)
+  printf 'Authorization: PVEAPIToken=tofu-probe@pve!cloud-ref=%s\n' "$sec" > "$hdr"; sec=""
+  node=$(ssh -o BatchMode=yes "${SITE_A_SSH}" 'hostname -s')
+  pstatus() { curl -sk -m 8 -H @"$hdr" "$api/nodes/$node/qemu/$probe_vmid/status/current" | python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("data") or {}).get("status","?"))'; }
+  record step6.probe_start 200 "$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST -H @"$hdr" "$api/nodes/$node/qemu/$probe_vmid/status/start")"
+  i=0; up=no
+  while [ $i -lt 40 ]; do
+    [ "$(on "$probe" 'echo up=yes' | sed -n 's/^up=//p')" = yes ] && { up=yes; break; }
+    sleep 5; i=$((i + 1))
+  done
+  record step6.probe_reachable_via_gateway yes "$up"
+  if [ "$up" = yes ]; then
+    c2=$(counters)
+    capture_start eth0 "$p_ip" 75 "$tmpd/cap-p"
+    sleep 3
+    pr=$(on "$probe" "$(probe_script "$p_ip")")
+    capture_wait "$tmpd/cap-p"; wan_frames=$cap_result
+    c3=$(counters)
+    for k in $targets; do record "step6.probe.$k" blocked "$(val "$pr" "$k")"; done
+    record step6.probe.frames_leaving_eth0 0 "${wan_frames:-no capture}"
+    for n in "vlan${vlan}_to_wan" "vlan${vlan}_to_private" "vlan${vlan}_input_drop"; do
+      d=$(delta "$c2" "$c3" "$n")
+      record "step6.probe.counter_rose.$n" yes "$([ "$d" -gt 0 ] && echo yes || echo "no ($d)")"
+    done
+  fi
+  # ACPI shutdown, hard stop only after 90 s (see test-1.sh).
+  record step6.probe_stop 200 "$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST -H @"$hdr" \
+    --data-urlencode timeout=90 --data-urlencode forceStop=1 "$api/nodes/$node/qemu/$probe_vmid/status/shutdown")"
+  i=0; st=?
+  while [ $i -lt 60 ]; do st=$(pstatus); [ "$st" = stopped ] && break; sleep 3; i=$((i + 1)); done
+  record step6.probe_stopped_again stopped "$st"
+  rm -f "$hdr"
+  finish isolation
+}
+
+# --- step 7: fail-closed gateway -----------------------------------------------------
+gwstate() { # -> key=value: table, gate, ip_forward, nft (unit state), marker
+  echo 'echo table=$(nft list table inet msp-edge >/dev/null 2>&1 && echo loaded || echo missing)
+echo gate=$(systemctl is-active cloud-ref-forward-gate 2>/dev/null)
+echo ip_forward=$(sysctl -n net.ipv4.ip_forward)
+echo nft=$(systemctl is-active nftables 2>/dev/null)
+echo marker=$(nft list counter inet msp-edge forward_drop 2>/dev/null | sed -n "s/.*packets \([0-9]*\).*/\1/p")' | gwsh 2>/dev/null
+}
+gw_up() { # wait up to $1 seconds for SSH over wg0
+  i=0; while [ $i -lt "$1" ]; do echo true | gwsh >/dev/null 2>&1 && return 0; sleep 5; i=$((i + 5)); done; return 1
+}
+arm_safety() { # restart nftables (and with it the gate) if a case gets stuck
+  echo 'systemctl stop cloud-ref-t2-safety.timer 2>/dev/null; systemctl reset-failed cloud-ref-t2-safety.timer cloud-ref-t2-safety.service 2>/dev/null
+cp -n /etc/nftables/msp-edge.nft /root/msp-edge.nft.t2bak
+systemd-run --quiet --unit=cloud-ref-t2-safety --on-active=600 /bin/sh -c "cp /root/msp-edge.nft.t2bak /etc/nftables/msp-edge.nft; systemctl restart nftables; systemctl start cloud-ref-forward-gate"' | gwsh >/dev/null 2>&1
+}
+restore_gw() {
+  echo 'cp /root/msp-edge.nft.t2bak /etc/nftables/msp-edge.nft && systemctl restart nftables && systemctl start cloud-ref-forward-gate' | gwsh >/dev/null 2>&1
+}
+uplink_sniff_start() { # count frames with source <src> on vmbr0's physical port(s) for <seconds>
+  ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n python3 - $1 $2" > "$3" 2>&1 <<'PY2' &
+import os, socket, sys, time
+src, secs = socket.inet_aton(sys.argv[1]), int(sys.argv[2])
+ports = [p for p in os.listdir("/sys/class/net/vmbr0/brif") if not p.startswith(("tap", "fw", "veth"))]
+socks = []
+for p in ports:
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3)); s.bind((p, 0)); s.setblocking(False); socks.append(s)
+end = time.time() + secs; n = 0
+while time.time() < end:
+    for s in socks:
+        try:
+            while True:
+                f = s.recv(4096)
+                if f[12:14] == b"\x08\x00" and f[26:30] == src: n += 1
+        except BlockingIOError:
+            pass
+    time.sleep(0.02)
+print("ports=%s" % ",".join(ports)); print("frames=%d" % n)
+PY2
+  up_pid=$!
+}
+
+fail_closed() {
+  echo "==> Test 2 fail-closed for $site"
+  s0=$(gwstate)
+  record step7.start.table loaded "$(val "$s0" table)"
+  record step7.start.gate active "$(val "$s0" gate)"
+  record step7.start.ip_forward 1 "$(val "$s0" ip_forward)"
+  arm_safety
+
+  # 7b. Bad reload: syntax error, reload -> the old ruleset stays loaded (one transaction).
+  m0=$(val "$s0" marker)
+  rr=$(echo 'echo "this is not nft" >> /etc/nftables/msp-edge.nft; systemctl reload nftables >/dev/null 2>&1 && echo succeeded || echo failed' | gwsh 2>/dev/null)
+  s1=$(gwstate)
+  record step7b.reload failed "$rr"
+  record step7b.table_still_loaded loaded "$(val "$s1" table)"
+  record step7b.counters_kept yes "$([ -n "$m0" ] && [ "$(val "$s1" marker)" -ge "$m0" ] 2>/dev/null && echo yes || echo no)"
+  record step7b.gate_still_active active "$(val "$s1" gate)"
+  restore_gw
+
+  # 7c. Service stopped: the ruleset goes, the gate goes with it, forwarding off.
+  echo 'systemctl stop nftables' | gwsh >/dev/null 2>&1
+  s2=$(gwstate)
+  record step7c.table missing "$(val "$s2" table)"
+  record step7c.gate inactive "$(val "$s2" gate)"
+  record step7c.ip_forward 0 "$(val "$s2" ip_forward)"
+  echo 'systemctl start nftables' | gwsh >/dev/null 2>&1
+  sleep 2
+  s3=$(gwstate)
+  record step7c.restart.table loaded "$(val "$s3" table)"
+  record step7c.restart.gate_follows_nftables active "$(val "$s3" gate)"
+  record step7c.restart.ip_forward 1 "$(val "$s3" ip_forward)"
+  [ "$(val "$s3" gate)" = active ] || restore_gw
+
+  # 7d. Manual flush (known gap R-03): systemd doesn't see it, so the gate stays open. The
+  #     tenant must still be blocked by the hypervisor layer; probe packets forwarded out of
+  #     eth0 must still not reach the hoster (edge-gw-a's WAN ipfilter).
+  echo 'nft flush ruleset' | gwsh >/dev/null 2>&1
+  s4=$(gwstate)
+  record step7d.table missing "$(val "$s4" table)"
+  record step7d.known_gap.gate_still_active active "$(val "$s4" gate)"
+  record step7d.known_gap.ip_forward_still_on 1 "$(val "$s4" ip_forward)"
+  r=$(on "$tenant" "$(probe_script "$t_ip")")
+  for k in wan_https wan_host private_host_mgmt other_tenant_gw; do record "step7d.tenant_still_blocked.$k" blocked "$(val "$r" "$k")"; done
+
+  hdr=$(mktemp); chmod 600 "$hdr"
+  sec=$(security find-generic-password -s cloud-ref-pve -a "$site/tofu-probe@pve!cloud-ref" -w 2>/dev/null)
+  printf 'Authorization: PVEAPIToken=tofu-probe@pve!cloud-ref=%s\n' "$sec" > "$hdr"; sec=""
+  node=$(ssh -o BatchMode=yes "${SITE_A_SSH}" 'hostname -s')
+  curl -sk -m 10 -o /dev/null -X POST -H @"$hdr" "$api/nodes/$node/qemu/$probe_vmid/status/start"
+  i=0; up=no
+  while [ $i -lt 40 ]; do [ "$(on "$probe" 'echo up=yes' | sed -n 's/^up=//p')" = yes ] && { up=yes; break; }; sleep 5; i=$((i + 1)); done
+  record step7d.probe_up yes "$up"
+  if [ "$up" = yes ]; then
+    capture_start eth0 "$p_ip" 60 "$tmpd/cap-f"
+    uplink_sniff_start "$p_ip" 60 "$tmpd/cap-u"
+    sleep 3
+    on "$probe" "for i in 1 2 3; do curl -s -m4 -o /dev/null https://1.1.1.1; done; echo done=1" >/dev/null
+    capture_wait "$tmpd/cap-f"; leaving=$cap_result
+    wait "$up_pid" 2>/dev/null; at_uplink=$(sed -n 's/^frames=//p' "$tmpd/cap-u" | tail -1)
+    record step7d.known_gap.probe_forwarded_out_eth0 yes "$([ "${leaving:-0}" -gt 0 ] 2>/dev/null && echo yes || echo "no (${leaving:-none})")"
+    record step7d.contained.probe_frames_at_host_uplink 0 "${at_uplink:-no capture}"
+  fi
+  curl -sk -m 10 -o /dev/null -X POST -H @"$hdr" --data-urlencode timeout=90 --data-urlencode forceStop=1 \
+    "$api/nodes/$node/qemu/$probe_vmid/status/shutdown"
+  restore_gw
+  s5=$(gwstate)
+  record step7d.restored.table loaded "$(val "$s5" table)"
+
+  # 7a. Broken ruleset at boot: nftables fails, the gate never starts, forwarding stays 0.
+  echo 'echo "this is not nft" >> /etc/nftables/msp-edge.nft; systemd-run --quiet --on-active=3 /usr/bin/systemctl reboot' | gwsh >/dev/null 2>&1
+  sleep 20
+  if gw_up 240; then
+    s6=$(gwstate)
+    record step7a.reachable_over_wg0_after_reboot yes yes
+    record step7a.nftables failed "$(val "$s6" nft)"
+    record step7a.table missing "$(val "$s6" table)"
+    record step7a.gate inactive "$(val "$s6" gate)"
+    record step7a.ip_forward 0 "$(val "$s6" ip_forward)"
+    restore_gw
+  else
+    record step7a.reachable_over_wg0_after_reboot yes no
+  fi
+
+  # Back to normal, safety timer off.
+  s7=$(gwstate)
+  record step7.end.table loaded "$(val "$s7" table)"
+  record step7.end.gate active "$(val "$s7" gate)"
+  record step7.end.ip_forward 1 "$(val "$s7" ip_forward)"
+  cl=$(echo 'nft -c -f /etc/nftables/msp-edge.nft && systemctl stop cloud-ref-t2-safety.timer 2>/dev/null; nft -c -f /etc/nftables/msp-edge.nft && rm -f /root/msp-edge.nft.t2bak && echo clean' | gwsh 2>/dev/null)
+  record step7.end.ruleset_file_valid_backup_removed clean "$cl"
+  i=0; st=?
+  while [ $i -lt 40 ]; do
+    st=$(curl -sk -m 8 -H @"$hdr" "$api/nodes/$node/qemu/$probe_vmid/status/current" | python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("data") or {}).get("status","?"))')
+    [ "$st" = stopped ] && break; sleep 3; i=$((i + 1))
+  done
+  record step7.end.probe_stopped stopped "$st"
+  rm -f "$hdr"
+  finish fail-closed
+}
+
+case "$part" in
+  isolation) isolation ;;
+  fail-closed) fail_closed ;;
+  *) echo "usage: $0 site-a isolation|fail-closed" >&2; exit 2 ;;
+esac

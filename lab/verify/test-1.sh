@@ -122,9 +122,13 @@ record probe.start_own 200 "$(http POST "/nodes/$node/qemu/$probe/status/start")
 i=0; s=""
 while [ $i -lt 30 ]; do s=$(status "$probe"); [ "$s" = running ] && break; sleep 2; i=$((i + 1)); done
 record probe.own_running running "$s"
-record probe.stop_own 200 "$(http POST "/nodes/$node/qemu/$probe/status/stop")"
+sleep 60 # let the guest finish booting (cloud-init) before shutting it down again
+# ACPI shutdown, hard stop only after 90 s: a hard stop during cloud-init's first boot can
+# leave its freshly written network config empty on XFS (seen 2026-11-28).
+record probe.stop_own 200 "$(curl -sk --max-time 10 -o /dev/null -w '%{http_code}' -X POST -H @"$hdr" \
+  --data-urlencode timeout=90 --data-urlencode forceStop=1 "$api/nodes/$node/qemu/$probe/status/shutdown")"
 i=0
-while [ $i -lt 30 ]; do s=$(status "$probe"); [ "$s" = stopped ] && break; sleep 2; i=$((i + 1)); done
+while [ $i -lt 60 ]; do s=$(status "$probe"); [ "$s" = stopped ] && break; sleep 2; i=$((i + 1)); done
 record probe.own_stopped_again stopped "$s"
 [ "$was" = stopped ] || echo "  note: probe was '$was' before the drill"
 : > "$hdr"

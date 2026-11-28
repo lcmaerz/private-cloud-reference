@@ -58,17 +58,36 @@ for v in $vlans; do
   record "gw.vlan$v.dns_listening" 1 "$(val "$g" "dns$v")"
 done
 
+# DNS is queried at the gateway directly: getent would answer the VM's own name from
+# /etc/hosts (cloud-init writes it there).
 t=$(on "$tenant" "echo reached=yes;
-echo own=\$(getent ahostsv4 $tenant.msp.internal | awk 'NR==1{print \$1}');
-echo gw=\$(getent ahostsv4 $gw.msp.internal | awk 'NR==1{print \$1}');
-echo internet=\$(getent ahostsv4 example.com >/dev/null && echo resolves || echo refused);
-echo other_tenant=\$(getent ahostsv4 tenant-b-app-01.msp.internal >/dev/null && echo resolves || echo refused);
+q() { python3 -c '
+import socket, struct, sys
+name = sys.argv[1]
+q = struct.pack(\"!HHHHHH\", 0x1d2c, 0x0100, 1, 0, 0, 0)
+for l in name.split(\".\"): q += bytes([len(l)]) + l.encode()
+q += b\"\\x00\\x00\\x01\\x00\\x01\"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(q, (\"10.90.$tvlan.1\", 53))
+try: r = s.recv(512)
+except socket.timeout: print(\"timeout\"); sys.exit()
+rcode = r[3] & 15; an = struct.unpack(\"!H\", r[6:8])[0]
+if rcode == 5: print(\"refused\")
+elif rcode or not an: print(\"rcode%d\" % rcode)
+else: print(socket.inet_ntoa(r[-4:]))
+' \"\$1\"; }
+echo own=\$(q $tenant.msp.internal);
+echo gw=\$(q $gw.msp.internal);
+echo internet=\$(q example.com);
+echo other_tenant=\$(q tenant-b-app-01.msp.internal);
 echo ntp=\$(timeout 20 chronyd -Q -t 15 'server 10.90.$tvlan.1 iburst maxsamples 1' 2>&1 | grep -q 'System clock wrong by' && echo answers || echo silent)")
 record tenant.reachable_via_gateway_jump yes "$(val "$t" reached)"
 record tenant.dns_own_name "10.90.$tvlan.21" "$(val "$t" own)"
 record tenant.dns_gateway_name "10.90.$tvlan.1" "$(val "$t" gw)"
 record tenant.dns_no_recursion refused "$(val "$t" internet)"
-record tenant.dns_no_other_tenant refused "$(val "$t" other_tenant)"
+# msp.internal is a static zone in each VLAN's view: another tenant's name doesn't exist
+# there (NXDOMAIN, same answer as for any made-up name), so nothing about it leaks.
+record tenant.dns_no_other_tenant rcode3 "$(val "$t" other_tenant)"
 record tenant.ntp_on_gateway answers "$(val "$t" ntp)"
 
 printf '{"test":"edge-nft","site":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' "$site" "$ts" "$checks" "$all_pass" > "$out"
