@@ -217,10 +217,12 @@ EOF
 }
 
 # --- firewall: host firewall split (Rev 1.2.1, E-01) ----------------------------------
-# PVE's own firewall owns everything addressed to the host. The datacenter-wide built-in
-# management allows are narrowed to the operator (local_network alias + management IPSet),
-# and host.fw accepts only the wg-oob port from the WAN side plus :8006/:22 from the operator
-# on wg-oob. pveproxy listens on all addresses (so localhost consumers keep working) and
+# PVE's own firewall owns everything addressed to the host. proxmox-firewall's built-in
+# rule (tcp 22, 3128, 5900-5999, 8006 -> accept-management) accepts the management IPSet on
+# *any* interface; with the operator address in it, a spoofed 10.90.253.10 SYN on vmbr0 was
+# answered (Test 3, rp_filter=2). So local_network and the management IPSet are loopback
+# only: the built-in matches nothing that arrives from outside, and host.fw accepts only the
+# wg-oob port from the WAN side plus :8006/:22 from the operator, bound to wg-oob. pveproxy listens on all addresses (so localhost consumers keep working) and
 # refuses everyone but loopback and the operator as a second layer.
 #
 # Every apply backs up the three files and arms a transient systemd timer that restores
@@ -317,10 +319,10 @@ $FW_MARKER
 enable: 1
 
 [ALIASES]
-local_network $OPERATOR_WG_IP # operator workstation via wg-oob
+local_network 127.0.0.1 # see stage comment: the built-in management allows must match nothing
 
 [IPSET management]
-$OPERATOR_WG_IP # operator workstation via wg-oob
+127.0.0.1 # see stage comment
 FW
   fw_write "$cluster_fw" "$tmp"
 

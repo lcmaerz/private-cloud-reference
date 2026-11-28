@@ -147,7 +147,7 @@ table is final. An accept in a custom table can't override proxmox-firewall's dr
 
 | Rule | Owner | Where | Host |
 | --- | --- | --- | --- |
-| `:8006`/`:22` only from `10.90.253.10` | PVE host firewall | `cluster.fw` alias + IPSet; `host.fw` rules on `wg-oob` | both |
+| `:8006`/`:22` only from `10.90.253.10` | PVE host firewall | `host.fw` rules on `wg-oob`; `cluster.fw` alias + IPSet = `127.0.0.1` so the interface-less built-in allows match nothing (Test 3) | both |
 | `udp/51821` from WAN side | PVE host firewall | `host.fw` | both |
 | apt cache `tcp/3142` + NTP `udp/123` from host-plane VMs | PVE host firewall | `host.fw` | B |
 | pve-site-a → `pbs-b:8007`, `audit-sink-b:19532`; operator → `pbs-b:8007` | `msp_oob` forward | `/etc/msp/msp_oob.nft` | B |
@@ -161,10 +161,12 @@ table is final. An accept in a custom table can't override proxmox-firewall's dr
 enable: 1
 
 [ALIASES]
-local_network 10.90.253.10
+# Loopback only: proxmox-firewall's built-in accept-management rule is not bound to an
+# interface, so the operator address here would be accepted from any interface (Test 3).
+local_network 127.0.0.1
 
 [IPSET management]
-10.90.253.10 # operator workstation via wg-oob
+127.0.0.1
 ```
 ```
 # /etc/pve/nodes/<node>/host.fw
@@ -507,8 +509,10 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `10.90.253.10` arriving on a non-`wg-oob` interface is answered (8 SYN-ACKs into the tunnel
   in the test). Blind only (no handshake completes for the sender), but it contradicts E-01's
   interface binding. The host.fw rules (`-i wg-oob`) are correct but redundant to the built-in.
-  Open: narrow `management` (and `local_network`) so the built-in matches nothing, and/or
-  `rp_filter=1` on the hosts.
+  **Fixed 2026-11-28 (operator decision):** the `firewall` stage sets `local_network` and the
+  `management` IPSet to `127.0.0.1`, so the built-in matches only loopback (`tailscale serve`
+  still works via localhost) and the operator gets in only through the `-i wg-oob` host.fw
+  rules. Test 3's spoof step now passes on both hosts (with its control). `rp_filter` stays 2.
 - `net.ipv4.conf.vmbr0.forwarding=1` on both hosts (A: `/etc/sysctl.d/99-local.conf`; B: no
   sysctl file, set at runtime). Contradicts "vmbr0 never forwards".
 - `proxmox-firewall` restarts leave a foreign `inet msp_oob` table alone (coexistence holds).
@@ -660,8 +664,9 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    `test-2` (2026-11-28): isolation 39/39 and fail-closed 34/34 on Site A; all other checks pass
    afterwards, no drift. Step 4 (ten-cycle first-boot loop) deferred by the operator.
    `test-3` (2026-11-28) on both hosts: operator path, closed outside path, `msp_oob` coexistence
-   across a `proxmox-firewall` restart and guests on `vmbr0` all pass. Fails: spoofed operator
-   source is answered (finding below) and `vmbr0` forwarding = 1 on both hosts.
+   across a `proxmox-firewall` restart and guests on `vmbr0` all pass. The spoofed-operator
+   finding is fixed (built-in management narrowed to loopback); the only remaining failure is
+   `vmbr0` forwarding = 1 on both hosts (operator environment).
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
