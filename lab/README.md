@@ -146,3 +146,12 @@ lab/verify/test-2.sh site-a fail-closed    # breaks and restores edge-gw-a's fir
 `fail-closed` arms a 10-minute timer on edge-gw-a that restores the ruleset if a case hangs.
 After recreating `probe-a-110`, re-run `lab/push-stage.sh site-a tokens` (PVE drops the probe
 token's VM ACL with the VM) and `ssh-keygen -R 10.90.110.250`.
+
+## Test 3: host firewall coexistence
+
+```
+lab/verify/test-3.sh site-a
+lab/verify/test-3.sh site-b
+```
+Creates and removes a temporary network namespace on the host (spoof test) and loads and
+removes a temporary `msp_oob` table; restarts `proxmox-firewall` once.

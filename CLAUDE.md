@@ -414,6 +414,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/edge-nft-check.sh` | Gateway: table, gate active + `ip_forward=1`, no rollback pending, VLAN addresses, trunk address-free, unbound on each VLAN. From `tenant-a-app-01` via the gateway jump: own and gateway names resolve, internet and other-tenant names refused, NTP answers. |
 | `lab/verify/test-1.sh` | Test 1, VM level (pre-VM part = `tokens-check.sh`). Write probes carry a wrong digest: PVE checks permissions (incl. bridge access) first, so 403 = forbidden, 500 "checksum mismatch" = permitted and nothing applied; real digests are compared before/after as root. Tenant: own VM + own VNet permitted; `vmbr0`, `vmbr90`, `vnettb`, edge-gw, probe, non-kit VM forbidden. Platform: edge-gw on `vmbr0` + trunk permitted; tenant VNet, tenant VM, non-kit VM forbidden. Probe: start/stop own (really run), config write and starting edge-gw/tenant forbidden. |
 | `lab/verify/test-2.sh` | Test 2. `isolation` (steps 1-3, 5, 6): tenant (hypervisor layer) and probe (gateway layer) try WAN, host public, host management, CGNAT, other tenant's gateway, platform gateway, own gateway SSH, public IPv6; evidence = `msp-edge` named counter deltas + read-only AF_PACKET captures on edge-gw-a (tenant: no frames at the gateway; probe: counters rise, nothing leaves `eth0`); ipfilter spoof with an allowed flow (DNS from `.99` dropped, from `.21` answered). `fail-closed` (step 7): bad reload keeps the old ruleset; stopped service takes gate and forwarding down; manual flush leaves the gate open (known gap) but the tenant stays blocked and probe packets forwarded out `eth0` never reach the host uplink (edge-gw-a's WAN ipfilter); broken ruleset at boot = nftables failed, gate off, `ip_forward=0`. Each case restored; a 10-minute safety timer restores the ruleset if a case hangs. Step 4 (first-boot loop) not implemented yet. |
+| `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
 | `lab/edge-day0.sh` | `site-a`: runs the playbook against the WAN address with `DAY0_SSH_SOURCE=OPERATOR_PUBLIC_IP` (needs `edge_day0_ssh=true` in Tofu first). `site-a --close`: re-runs it over `wg0` without the Day-0 rule. |
 | `lab/verify/edge-day0-check.sh` | WAN `:22` closed from outside, SSH over `wg0` works, gateway sysctls/`wg0`/`msp-edge` policies, no WAN SSH rule, hypervisor WAN rules = `udp/51820` only. |
 | `tofu/run.sh` | Wrapper (bash 3.2): `up` = apply `power_on=false` then `power_on=true`; `init-passphrase` generates the state passphrase into the Keychain (`cloud-ref-tofu` / `state-passphrase`) without printing it; otherwise exports `TF_VAR_*` from `.env` (`SITE_A_NODE`, `SITE_A_VM_STORAGE`) and the Keychain (tokens, passphrase) and runs `tofu -chdir=tofu`. |
@@ -498,6 +499,23 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - With the gateway's ruleset flushed by hand (R-03 known gap) the probe's packets are forwarded
   out of edge-gw-a's `eth0` but never reach the host uplink: the WAN NIC's hypervisor ipfilter
   (`185.x` source only) contains the gap. Tenant traffic stays blocked by its own firewall.
+
+**Lab findings (Test 3):**
+- **Spoofed operator source is accepted on both hosts.** `proxmox-firewall`'s built-in
+  `tcp dport { 22, 3128, 5900-5999, 8006 } jump accept-management` accepts the `management`
+  IPSet (= `10.90.253.10`) on *any* interface; with `rp_filter=2` (loose) a SYN from
+  `10.90.253.10` arriving on a non-`wg-oob` interface is answered (8 SYN-ACKs into the tunnel
+  in the test). Blind only (no handshake completes for the sender), but it contradicts E-01's
+  interface binding. The host.fw rules (`-i wg-oob`) are correct but redundant to the built-in.
+  Open: narrow `management` (and `local_network`) so the built-in matches nothing, and/or
+  `rp_filter=1` on the hosts.
+- `net.ipv4.conf.vmbr0.forwarding=1` on both hosts (A: `/etc/sysctl.d/99-local.conf`; B: no
+  sysctl file, set at runtime). Contradicts "vmbr0 never forwards".
+- `proxmox-firewall` restarts leave a foreign `inet msp_oob` table alone (coexistence holds).
+- On the WireGuard interface an `AF_PACKET` socket bound to `ETH_P_IP` sees only incoming
+  packets; outgoing ones need `ETH_P_ALL`. The first spoof run reported a false 0 until a
+  control connection showed the capture was blind.
+- `bc` is not installed on PVE 9.3.
 
 **Lab findings (tokens, PVE 9.3):**
 - `GET /nodes/<node>/network` and `GET /cluster/options` answer any authenticated token with
@@ -641,6 +659,9 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    "token without expiry rejected" case is `tokens-check`'s `policy.*` checks.
    `test-2` (2026-11-28): isolation 39/39 and fail-closed 34/34 on Site A; all other checks pass
    afterwards, no drift. Step 4 (ten-cycle first-boot loop) deferred by the operator.
+   `test-3` (2026-11-28) on both hosts: operator path, closed outside path, `msp_oob` coexistence
+   across a `proxmox-firewall` restart and guests on `vmbr0` all pass. Fails: spoofed operator
+   source is answered (finding below) and `vmbr0` forwarding = 1 on both hosts.
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0
