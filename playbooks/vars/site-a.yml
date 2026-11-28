@@ -1,0 +1,7 @@
+# Site A VLANs on edge-gw-a's trunk (eth1). IPAM: third octet = VLAN ID, gateway .1.
+# role: platform | tenant | dmz. No VLAN gets any forwarding yet: every workload path to
+# the WAN, to RFC1918/CGNAT space and between VLANs is dropped and counted (INV-05).
+edge_vlans:
+  - { id: 101, role: platform, name: platform }
+  - { id: 110, role: tenant, name: tenant-a, tenant: a }
+  - { id: 120, role: tenant, name: tenant-b, tenant: b }

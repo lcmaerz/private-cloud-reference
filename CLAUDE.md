@@ -410,6 +410,8 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `tofu/outputs.tf` | `topology_contract` (schema_version 1): per host `site`, `role`, `tenant`, `data_class`, `address` (edge-gw: `wg0` `10.90.254.x`; guests: VLAN address), `jump` (host to ProxyJump through), `vm_id`. Precondition: every jump names a host in the contract. |
 | `config/inventory/tofu_inventory.py` | Ansible dynamic inventory (stdlib only): reads the contract via `tofu/run.sh output -json` (or `TOPOLOGY_CONTRACT_FILE`), refuses unknown `schema_version`, invalid names, unknown or chained jumps. Groups `site_*`, `role_*`, `tenant_*`, `dataclass_*`; host vars `ansible_host`, `ansible_user: ops`, `cloud_ref`, ProxyJump via the jump host's address. |
 | `ansible.cfg` + `playbooks/bootstrap-edge.yml` | Day-0 for `role_edge_gw`: `ip_forward=0`, `rp_filter=1`, IPv6 forwarding off; `wireguard-tools`, `nftables`, `chrony` (NTS upstreams); `wg0` key generated on the gateway, `wg0` = `10.90.254.x/24` `udp/51820` with the operator peer `.10`; Day-0 `inet msp-edge` (input/forward policy drop; `wg0` transport, SSH from the operator on `wg0`, SSH on `eth0` only from `DAY0_SSH_SOURCE` while set), loaded with a `systemd-run` rollback that flushes unless a fresh SSH connection gets in. Fetches the `wg0` public key to `lab/workstation/keys/` (gitignored). Full ruleset + forward gate = `edge-nft`. |
+| `playbooks/edge-gw.yml` (+ `templates/`, `vars/site-a.yml`) | edge-nft: trunk `eth1` pinned address-free (NM `no-auto-default=*`), VLAN subinterfaces `eth1.<id>` = `10.90.<id>.1/24` (A: 101, 110, 120). Atomic `/etc/nftables/msp-edge.nft` (`flush ruleset` in-file, `nft -c` validated): input policy drop (wg0 transport, SSH from the operator on `wg0`, per VLAN DNS/NTP/ping only to its own `.1` from its own subnet on its own subinterface, counted drops); forward policy drop with named counters `vlan<id>_to_private` / `vlan<id>_to_wan` / `forward_drop` (nothing forwarded yet: INV-05). Forward gate `cloud-ref-forward-gate.service` (`BindsTo=nftables.service`, `ExecStartPre` checks the table, `ExecStop` → `ip_forward=0`). `unbound`: per-VLAN views with only that VLAN's `*.msp.internal` names, `local-zone "." refuse` (non-recursive). `chrony` serves the VLANs via `/etc/chrony.d`. Ruleset loads with a rollback (`systemctl stop nftables`, which also closes the gate) cancelled after a fresh SSH connection. `bootstrap-edge.yml` leaves all of this alone once it is present. |
+| `lab/verify/edge-nft-check.sh` | Gateway: table, gate active + `ip_forward=1`, no rollback pending, VLAN addresses, trunk address-free, unbound on each VLAN. From `tenant-a-app-01` via the gateway jump: own and gateway names resolve, internet and other-tenant names refused, NTP answers. |
 | `lab/edge-day0.sh` | `site-a`: runs the playbook against the WAN address with `DAY0_SSH_SOURCE=OPERATOR_PUBLIC_IP` (needs `edge_day0_ssh=true` in Tofu first). `site-a --close`: re-runs it over `wg0` without the Day-0 rule. |
 | `lab/verify/edge-day0-check.sh` | WAN `:22` closed from outside, SSH over `wg0` works, gateway sysctls/`wg0`/`msp-edge` policies, no WAN SSH rule, hypervisor WAN rules = `udp/51820` only. |
 | `tofu/run.sh` | Wrapper (bash 3.2): `up` = apply `power_on=false` then `power_on=true`; `init-passphrase` generates the state passphrase into the Keychain (`cloud-ref-tofu` / `state-passphrase`) without printing it; otherwise exports `TF_VAR_*` from `.env` (`SITE_A_NODE`, `SITE_A_VM_STORAGE`) and the Keychain (tokens, passphrase) and runs `tofu -chdir=tofu`. |
@@ -466,6 +468,11 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `10.90.254.10` for `wg0` targets (`BindAddress`, and a binding `ProxyCommand` for hosts
   behind the gateway, since `ProxyJump` can't carry it).
 - AlmaLinux's guest agent refuses `guest-exec`; checks run over SSH instead.
+- AlmaLinux 10 `nftables.service` reloads as one transaction (`flush ruleset; include ...`)
+  and its stop flushes the ruleset: Test 2's bad-reload and service-stopped cases rely on both.
+- Replacing `/etc/unbound/unbound.conf` drops the stock `chroot: ""`; unbound then chroots and
+  fails `Type=notify` (`sd_notify failed /run/systemd/notify`). The template sets it again.
+  `/etc/chrony.d` does not exist by default on AlmaLinux 10.
 
 **Lab findings (tokens, PVE 9.3):**
 - `GET /nodes/<node>/network` and `GET /cluster/options` answer any authenticated token with
@@ -601,6 +608,9 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    temporary SSH allow from the operator's public IP (`edge_day0_ssh`), then was closed in both
    the edge filter and the hypervisor firewall; Ansible reaches edge-gw-a over `wg0` via the
    inventory. `edge-day0-check` passes 12/12.
+   `edge-nft` (2026-11-28): `edge-gw.yml` applied to edge-gw-a over `wg0`; idempotent re-run
+   `changed=0`; `edge-nft-check` 17/17; a Day-0 re-run leaves it intact. Fail-closed cases and
+   isolation drills are Test 2.
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0

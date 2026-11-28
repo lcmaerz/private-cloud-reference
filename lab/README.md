@@ -117,3 +117,12 @@ lab/verify/edge-day0-check.sh site-a
 ```
 Needs `SITE_A_EDGE_WAN_ADDR`, `SITE_A_EDGE_WAN_GW` and `OPERATOR_PUBLIC_IP` in `.env`, and the
 VM key loaded (`ssh-add --apple-use-keychain ~/.ssh/cloud-ref_ed25519`).
+
+## Edge gateway ruleset (`edge-nft`)
+
+```
+ansible-playbook playbooks/edge-gw.yml -l edge-gw-a     # over wg0
+lab/verify/edge-nft-check.sh site-a
+```
+Loads the full `msp-edge` ruleset with a 3-minute rollback that only a fresh SSH connection
+cancels. VLANs per site live in `playbooks/vars/site-<x>.yml`.

@@ -1,0 +1,214 @@
+# edge-gw.yml: full edge gateway configuration (card edge-nft; section 5, R-03, INV-05).
+#
+#   ansible-playbook playbooks/edge-gw.yml -l edge-gw-a        (over wg0, after bootstrap-edge.yml)
+#
+#   - trunk eth1 pinned (no addresses, no auto profiles); VLAN subinterfaces eth1.<id> = 10.90.<id>.1/24
+#   - atomic ruleset /etc/nftables/msp-edge.nft (flush ruleset in-file), loaded with a rollback
+#     timer that flushes it unless a fresh SSH connection still gets in
+#   - forward gate unit: forwarding only while msp-edge is loaded (BindsTo + ExecStop)
+#   - unbound: non-recursive per-VLAN views of *.msp.internal; chrony serves the VLANs
+- name: Edge gateway
+  hosts: role_edge_gw
+  become: true
+  gather_facts: true
+  vars_files:
+    - "vars/site-{{ cloud_ref.site }}.yml"
+  vars:
+    wan_if: eth0
+    trunk_if: eth1
+    wg0_port: 51820
+    operator_wg0_ip: 10.90.254.10
+    nft_rollback_secs: 180
+    # *.msp.internal records per VLAN, from the inventory (topology_contract).
+    vlan_hosts: >-
+      {%- set out = {} -%}
+      {%- for h in groups['all'] if h != inventory_hostname and hostvars[h].cloud_ref is defined -%}
+      {%-   set a = hostvars[h].cloud_ref.address -%}
+      {%-   if a is match('^10\.90\.[0-9]+\.[0-9]+$') -%}
+      {%-     set vid = a.split('.')[2] -%}
+      {%-     set _ = out.update({vid: out.get(vid, []) + [{'name': h, 'address': a}]}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out }}
+  tasks:
+    - name: Packages
+      ansible.builtin.dnf:
+        name: [nftables, unbound, chrony]
+        state: present
+
+    # --- trunk and VLAN subinterfaces ------------------------------------------------
+    - name: No automatic NetworkManager profiles (they would DHCP on the trunk)
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/90-cloud-ref.conf
+        mode: "0644"
+        content: |
+          # Managed by edge-gw.yml
+          [main]
+          no-auto-default=*
+      register: nm_conf
+
+    - name: Reload NetworkManager config
+      when: nm_conf.changed
+      ansible.builtin.command: nmcli general reload conf
+      changed_when: true
+
+    - name: Remove the auto profile
+      community.general.nmcli:
+        conn_name: Wired connection 1
+        state: absent
+
+    - name: Trunk without addresses
+      community.general.nmcli:
+        conn_name: "{{ trunk_if }}"
+        ifname: "{{ trunk_if }}"
+        type: ethernet
+        method4: disabled
+        method6: disabled
+        autoconnect: true
+        state: present
+
+    - name: VLAN subinterfaces
+      community.general.nmcli:
+        conn_name: "{{ trunk_if }}.{{ item.id }}"
+        ifname: "{{ trunk_if }}.{{ item.id }}"
+        type: vlan
+        vlandev: "{{ trunk_if }}"
+        vlanid: "{{ item.id }}"
+        ip4: "10.90.{{ item.id }}.1/24"
+        method6: disabled
+        autoconnect: true
+        state: present
+      loop: "{{ edge_vlans }}"
+      loop_control:
+        label: "{{ trunk_if }}.{{ item.id }} {{ item.name }}"
+
+    - name: Bring the trunk and VLANs up
+      ansible.builtin.command: "nmcli connection up {{ item }}"
+      loop: "{{ [trunk_if] + edge_vlans | map(attribute='id') | map('regex_replace', '^', trunk_if ~ '.') | list }}"
+      changed_when: false
+
+    # --- DNS and NTP for the VLANs ------------------------------------------------
+    - name: unbound config
+      ansible.builtin.template:
+        src: templates/unbound.conf.j2
+        dest: /etc/unbound/unbound.conf
+        mode: "0644"
+        validate: unbound-checkconf %s
+      notify: Restart unbound
+
+    - name: unbound enabled
+      ansible.builtin.systemd_service:
+        name: unbound
+        enabled: true
+        state: started
+
+    - name: /etc/chrony.d
+      ansible.builtin.file:
+        path: /etc/chrony.d
+        state: directory
+        mode: "0755"
+
+    - name: chrony reads /etc/chrony.d
+      ansible.builtin.lineinfile:
+        path: /etc/chrony.conf
+        line: confdir /etc/chrony.d
+      notify: Restart chronyd
+
+    - name: chrony serves the VLANs
+      ansible.builtin.copy:
+        dest: /etc/chrony.d/cloud-ref-serve.conf
+        mode: "0644"
+        content: |
+          # Managed by edge-gw.yml
+          {% for v in edge_vlans %}
+          allow 10.90.{{ v.id }}.0/24
+          {% endfor %}
+      notify: Restart chronyd
+
+    - name: Flush handlers before the firewall changes
+      ansible.builtin.meta: flush_handlers
+
+    # --- ruleset and forward gate -------------------------------------------------
+    - name: Ruleset (validated before it is written)
+      ansible.builtin.template:
+        src: templates/msp-edge.nft.j2
+        dest: /etc/nftables/msp-edge.nft
+        mode: "0600"
+        validate: nft -c -f %s
+      register: nft_file
+
+    - name: nftables loads msp-edge.nft
+      ansible.builtin.copy:
+        dest: /etc/sysconfig/nftables.conf
+        mode: "0600"
+        content: |
+          # Managed by edge-gw.yml
+          include "/etc/nftables/msp-edge.nft"
+
+    - name: Forward gate unit
+      ansible.builtin.template:
+        src: templates/forward-gate.service.j2
+        dest: /etc/systemd/system/cloud-ref-forward-gate.service
+        mode: "0644"
+      register: gate_unit
+
+    - name: Load the ruleset with a rollback armed
+      when: nft_file.changed
+      block:
+        - name: Arm rollback (flush unless cancelled; the gate takes forwarding down with it)
+          ansible.builtin.command: >
+            systemd-run --unit=cloud-ref-nft-rollback --on-active={{ nft_rollback_secs }}s
+            /usr/bin/systemctl stop nftables
+          changed_when: true
+
+        - name: Reload (one transaction)
+          ansible.builtin.systemd_service:
+            name: nftables
+            enabled: true
+            state: reloaded
+
+    - name: Gate enabled and started
+      ansible.builtin.systemd_service:
+        name: cloud-ref-forward-gate
+        enabled: true
+        state: started
+        daemon_reload: "{{ gate_unit.changed }}"
+
+    - name: Prove a fresh SSH connection still gets in
+      ansible.builtin.meta: reset_connection
+
+    - name: Wait for it
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+
+    - name: Cancel the rollback
+      when: nft_file.changed
+      ansible.builtin.systemd_service:
+        name: cloud-ref-nft-rollback.timer
+        state: stopped
+
+    - name: Actual state
+      ansible.builtin.shell: |
+        set -eu
+        nft list table inet msp-edge >/dev/null
+        [ "$(systemctl is-active cloud-ref-forward-gate)" = active ]
+        [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
+        [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = 1 ]
+        [ "$(sysctl -n net.ipv6.conf.all.forwarding)" = 0 ]
+        {% for v in edge_vlans %}
+        ip -4 -o addr show dev {{ trunk_if }}.{{ v.id }} | grep -q 'inet 10.90.{{ v.id }}.1/24'
+        {% endfor %}
+        [ -z "$(ip -o addr show dev {{ trunk_if }} | grep -v 'inet6 fe80')" ]
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+  handlers:
+    - name: Restart unbound
+      ansible.builtin.systemd_service:
+        name: unbound
+        state: restarted
+    - name: Restart chronyd
+      ansible.builtin.systemd_service:
+        name: chronyd
+        state: restarted

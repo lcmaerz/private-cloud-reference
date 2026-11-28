@@ -1,0 +1,41 @@
+# Managed by edge-gw.yml. Non-recursive internal DNS for the VLANs (section 5): each VLAN
+# gets a view with only its own *.msp.internal names; everything else is refused, so
+# tenants can't resolve each other or the internet through the gateway.
+server:
+    # Stock EL settings this file replaces: no chroot (the unit is Type=notify and needs
+    # /run/systemd/notify), unprivileged user, state in /etc/unbound.
+    chroot: ""
+    username: "unbound"
+    directory: "/etc/unbound"
+    # Local zones only: no recursion, so no DNSSEC validation either.
+    module-config: "iterator"
+    interface: 127.0.0.1
+{% for v in edge_vlans %}
+    interface: 10.90.{{ v.id }}.1
+{% endfor %}
+    ip-freebind: yes
+    do-ip6: no
+    hide-identity: yes
+    hide-version: yes
+    qname-minimisation: yes
+    access-control: 0.0.0.0/0 refuse
+    access-control: 127.0.0.0/8 refuse
+{% for v in edge_vlans %}
+    access-control: 10.90.{{ v.id }}.0/24 allow
+    access-control-view: 10.90.{{ v.id }}.0/24 vlan{{ v.id }}
+{% endfor %}
+
+{% for v in edge_vlans %}
+view:
+    name: "vlan{{ v.id }}"
+    view-first: no
+    local-zone: "." refuse
+    local-zone: "msp.internal." static
+    local-data: "{{ inventory_hostname }}.msp.internal. A 10.90.{{ v.id }}.1"
+{% for h in vlan_hosts[v.id | string] | default([]) %}
+    local-data: "{{ h.name }}.msp.internal. A {{ h.address }}"
+{% endfor %}
+
+{% endfor %}
+remote-control:
+    control-enable: no

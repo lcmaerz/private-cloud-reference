@@ -1,0 +1,64 @@
+#!/usr/sbin/nft -f
+# Managed by edge-gw.yml. Atomic: nftables.service loads and reloads this as one
+# transaction, so a syntax error leaves the previous ruleset in place (R-03).
+flush ruleset
+
+define WAN = "{{ wan_if }}"
+define OPERATOR = {{ operator_wg0_ip }}
+
+table inet msp-edge {
+  # WAN egress drop set: no workload reaches private or CGNAT space through the gateway.
+  set private_v4 {
+    type ipv4_addr
+    flags interval
+    elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }
+  }
+
+  # Named counters for the drills (Test 2 step 6: the gateway layer must count the drops).
+  counter input_drop {}
+  counter forward_drop {}
+{% for v in edge_vlans %}
+  counter vlan{{ v.id }}_input_drop {}
+  counter vlan{{ v.id }}_to_private {}
+  counter vlan{{ v.id }}_to_wan {}
+{% endfor %}
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+
+    # Plane 2 transport and management: SSH only from the operator, only over wg0.
+    iifname $WAN udp dport {{ wg0_port }} accept
+    iifname "wg0" ip saddr $OPERATOR tcp dport 22 accept
+
+    # Per VLAN: DNS and NTP on the gateway address, pinned to interface and source subnet.
+{% for v in edge_vlans %}
+    iifname "{{ trunk_if }}.{{ v.id }}" ip saddr 10.90.{{ v.id }}.0/24 ip daddr 10.90.{{ v.id }}.1 udp dport { 53, 123 } accept
+    iifname "{{ trunk_if }}.{{ v.id }}" ip saddr 10.90.{{ v.id }}.0/24 ip daddr 10.90.{{ v.id }}.1 tcp dport 53 accept
+    iifname "{{ trunk_if }}.{{ v.id }}" ip saddr 10.90.{{ v.id }}.0/24 ip daddr 10.90.{{ v.id }}.1 icmp type echo-request limit rate 10/second accept
+    iifname "{{ trunk_if }}.{{ v.id }}" counter name "vlan{{ v.id }}_input_drop" drop
+{% endfor %}
+
+    iifname $WAN icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, destination-unreachable, packet-too-big, time-exceeded } accept
+    counter name "input_drop" drop
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    # Zero direct workload egress (INV-05): nothing is allowed yet; each path is counted.
+{% for v in edge_vlans %}
+    iifname "{{ trunk_if }}.{{ v.id }}" ip daddr @private_v4 counter name "vlan{{ v.id }}_to_private" drop
+    iifname "{{ trunk_if }}.{{ v.id }}" oifname $WAN counter name "vlan{{ v.id }}_to_wan" drop
+{% endfor %}
+    counter name "forward_drop" drop
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}

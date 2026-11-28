@@ -1,0 +1,18 @@
+# Managed by edge-gw.yml. Forward gate (R-03): IPv4 forwarding is on only while the
+# msp-edge ruleset is loaded. ip_forward=0 at boot (sysctl.d); BindsTo stops this unit,
+# and ExecStop turns forwarding off, whenever nftables.service stops (which flushes the
+# ruleset on AlmaLinux). Known gap: a manual `nft flush ruleset` bypasses systemd.
+[Unit]
+Description=cloud-ref forward gate (forwarding only with the msp-edge ruleset)
+After=nftables.service
+BindsTo=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/sbin/nft list table inet msp-edge
+ExecStart=/usr/sbin/sysctl -q -w net.ipv4.ip_forward=1
+ExecStop=/usr/sbin/sysctl -q -w net.ipv4.ip_forward=0
+
+[Install]
+WantedBy=nftables.service

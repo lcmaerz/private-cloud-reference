@@ -29,12 +29,24 @@
           - operator_wg_pubkey is match('^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$')
         fail_msg: "OPERATOR_WG_PUBKEY is missing or not a WireGuard public key"
 
+    # Once edge-gw.yml owns the gateway, re-running Day-0 must not undo it: the ruleset,
+    # nftables.conf and the live forwarding state are left alone.
+    - name: Is the full edge configuration already in place?
+      ansible.builtin.command: grep -q 'Managed by edge-gw.yml' /etc/nftables/msp-edge.nft
+      register: full_config_check
+      changed_when: false
+      failed_when: false
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        edge_full_config: "{{ full_config_check.rc == 0 }}"
+
     - name: Forwarding off, strict reverse-path filter, no IPv6 forwarding
       ansible.posix.sysctl:
         name: "{{ item.key }}"
         value: "{{ item.value }}"
         sysctl_file: /etc/sysctl.d/90-cloud-ref-edge.conf
-        reload: true
+        reload: "{{ not edge_full_config }}"
       loop: "{{ sysctls | dict2items }}"
       vars:
         sysctls:
@@ -61,6 +73,7 @@
           server ptbtime1.ptb.de iburst nts
           server nts.netnod.se iburst nts
           server time.cloudflare.com iburst nts
+          confdir /etc/chrony.d
           ntsdumpdir /var/lib/chrony
           driftfile /var/lib/chrony/drift
           makestep 1.0 3
@@ -103,6 +116,7 @@
         state: "{{ wg0_conf.changed | ternary('restarted', 'started') }}"
 
     - name: Day-0 input filter
+      when: not edge_full_config
       ansible.builtin.copy:
         dest: /etc/nftables/msp-edge.nft
         mode: "0600"
@@ -139,6 +153,7 @@
       register: nft_file
 
     - name: nftables loads msp-edge.nft at boot
+      when: not edge_full_config
       ansible.builtin.copy:
         dest: /etc/sysconfig/nftables.conf
         mode: "0600"
@@ -147,7 +162,7 @@
           include "/etc/nftables/msp-edge.nft"
 
     - name: Load the filter with a rollback armed
-      when: nft_file.changed
+      when: not edge_full_config and nft_file.changed
       block:
         - name: Arm rollback (flushes the ruleset unless cancelled; forwarding stays off)
           ansible.builtin.command: >
@@ -170,7 +185,7 @@
         timeout: 60
 
     - name: Cancel the rollback
-      when: nft_file.changed
+      when: not edge_full_config and nft_file.changed
       ansible.builtin.systemd_service:
         name: cloud-ref-nft-rollback.timer
         state: stopped
@@ -181,7 +196,7 @@
         [ "$(wg show wg0 listen-port)" = "{{ wg0_port }}" ]
         wg show wg0 peers | grep -qx '{{ operator_wg_pubkey }}'
         nft list table inet msp-edge >/dev/null
-        [ "$(sysctl -n net.ipv4.ip_forward)" = "0" ]
+        {% if not edge_full_config %}[ "$(sysctl -n net.ipv4.ip_forward)" = "0" ]{% endif %}
         [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = "1" ]
       args:
         executable: /bin/bash

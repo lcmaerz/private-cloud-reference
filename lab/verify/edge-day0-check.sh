@@ -4,7 +4,8 @@
 #   lab/verify/edge-day0-check.sh site-a
 #
 # From the workstation: SSH to the WAN address is closed; SSH over wg0 (bound to
-# 10.90.254.10) works. On the gateway, over wg0: forwarding off, rp_filter strict, IPv6
+# 10.90.254.10) works. On the gateway, over wg0: forwarding off unless the forward gate is
+# active, rp_filter strict, IPv6
 # forwarding off, wg0 listening with the operator peer, msp-edge loaded with no SSH rule
 # on the WAN interface. On the host: the WAN NIC's hypervisor firewall admits only wg0.
 # Writes evidence/edge-day0-<site>-<timestamp>.json (local, gitignored). Bash 3.2.
@@ -47,6 +48,7 @@ record wan.ssh_closed closed "$(nc -G 5 -w 5 -z "$wan" 22 >/dev/null 2>&1 && ech
 g=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -b 10.90.254.10 "ops@$wg0" 'sudo -n bash -s' 2>/dev/null <<'EOF'
 echo "reached=yes"
 echo "ip_forward=$(sysctl -n net.ipv4.ip_forward)"
+echo "gate=$(systemctl is-active cloud-ref-forward-gate 2>/dev/null || true)"
 echo "rp_filter=$(sysctl -n net.ipv4.conf.all.rp_filter)"
 echo "ipv6_forwarding=$(sysctl -n net.ipv6.conf.all.forwarding)"
 echo "wg0_port=$(wg show wg0 listen-port 2>/dev/null)"
@@ -59,7 +61,10 @@ EOF
 )
 val() { printf '%s\n' "$g" | sed -n "s/^$1=//p"; }
 record wg0.ssh_reachable yes "$(val reached)"
-record gw.ip_forward 0 "$(val ip_forward)"
+# Forwarding is on exactly while the forward gate (edge-gw.yml) is active.
+want_fwd=0
+[ "$(val gate)" = active ] && want_fwd=1
+record gw.ip_forward "$want_fwd" "$(val ip_forward)"
 record gw.rp_filter 1 "$(val rp_filter)"
 record gw.ipv6_forwarding 0 "$(val ipv6_forwarding)"
 record gw.wg0_listen_port 51820 "$(val wg0_port)"
