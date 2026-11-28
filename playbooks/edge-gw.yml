@@ -37,7 +37,7 @@
         state: present
 
     # --- trunk and VLAN subinterfaces ------------------------------------------------
-    - name: No automatic NetworkManager profiles (they would DHCP on the trunk)
+    - name: NetworkManager makes no auto profiles (they would DHCP on the trunk) and leaves forwarding to the gate
       ansible.builtin.copy:
         dest: /etc/NetworkManager/conf.d/90-cloud-ref.conf
         mode: "0644"
@@ -45,6 +45,11 @@
           # Managed by edge-gw.yml
           [main]
           no-auto-default=*
+
+          [connection]
+          # 3 = leave forwarding alone. The default ("auto") resets it to the kernel default
+          # (0) on every activation, which undid the forward gate at boot.
+          ipv4.forwarding=3
       register: nm_conf
 
     - name: Reload NetworkManager config
@@ -167,11 +172,18 @@
             enabled: true
             state: reloaded
 
-    - name: Gate enabled and started
+    # Converge on the actual state, not the unit state (INV-06): an "active" gate with
+    # forwarding off (something reset it after the gate ran) gets restarted.
+    - name: Current forwarding
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: fwd_now
+      changed_when: false
+
+    - name: Gate enabled and running with forwarding on
       ansible.builtin.systemd_service:
         name: cloud-ref-forward-gate
         enabled: true
-        state: started
+        state: "{{ (gate_unit.changed or fwd_now.stdout != '1') | ternary('restarted', 'started') }}"
         daemon_reload: "{{ gate_unit.changed }}"
 
     - name: Prove a fresh SSH connection still gets in

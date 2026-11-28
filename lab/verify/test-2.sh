@@ -4,7 +4,8 @@
 #   lab/verify/test-2.sh site-a isolation     steps 1-3, 5, 6 (non-destructive)
 #   lab/verify/test-2.sh site-a fail-closed   step 7 on edge-gw-a: bad reload, service stopped,
 #                                             manual flush (known gap), broken ruleset at boot
-#                                             (reboots edge-gw-a). Each case is restored.
+#                                             (reboots edge-gw-a), clean reboot (gate wins the
+#                                             boot). Each case is restored.
 #
 # The two layers are tested separately:
 #   hypervisor layer  from tenant-a-app-01 (firewall=1, ipfilter): its packets must never
@@ -344,6 +345,20 @@ fail_closed() {
     restore_gw
   else
     record step7a.reachable_over_wg0_after_reboot yes no
+  fi
+
+  # 7e. Clean reboot: the gate must win the boot, forwarding on with the ruleset loaded.
+  #     (NetworkManager's ipv4.forwarding default used to reset it to 0 after the gate.)
+  echo 'systemd-run --quiet --on-active=3 /usr/bin/systemctl reboot' | gwsh >/dev/null 2>&1
+  sleep 20
+  if gw_up 240; then
+    sleep 15
+    s8=$(gwstate)
+    record step7e.clean_boot.table loaded "$(val "$s8" table)"
+    record step7e.clean_boot.gate active "$(val "$s8" gate)"
+    record step7e.clean_boot.ip_forward 1 "$(val "$s8" ip_forward)"
+  else
+    record step7e.reachable_over_wg0_after_reboot yes no
   fi
 
   # Back to normal, safety timer off.

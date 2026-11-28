@@ -126,6 +126,8 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
       }
     }
     dns {
+      # Explicit, or PVE copies the host's search domain (the operator's tailnet) into guests.
+      domain = "msp.internal"
       # Upstream for the gateway's own updates (Quad9, Swiss non-profit). Tenants never
       # see these: they resolve against edge-gw-a, which is non-recursive for them.
       servers = ["9.9.9.9", "149.112.112.112"]

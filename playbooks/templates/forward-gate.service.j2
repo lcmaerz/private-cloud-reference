@@ -4,7 +4,10 @@
 # ruleset on AlmaLinux). Known gap: a manual `nft flush ruleset` bypasses systemd.
 [Unit]
 Description=cloud-ref forward gate (forwarding only with the msp-edge ruleset)
-After=nftables.service
+# After NetworkManager too: at startup it resets forwarding to the kernel default (0) while it
+# takes over the interfaces, even with ipv4.forwarding=3, so a gate run before it is undone.
+After=nftables.service NetworkManager.service network-online.target
+Wants=network-online.target
 BindsTo=nftables.service
 
 [Service]

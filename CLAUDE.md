@@ -494,8 +494,11 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   config for a known instance: the probe had no IPv4 on every later boot. Drills now use ACPI
   shutdown (`status/shutdown`, `forceStop` after 90 s) and let the guest finish booting first.
 - PVE copies the host's DNS search domain (the operator's tailnet) into guests' cloud-init.
-  `dns.domain = "msp.internal"` is set for tenant-a-app-01 and probe-a-110; edge-gw-a still
-  has the host's (changing cloud-init makes it a new instance with new SSH host keys).
+  `dns.domain = "msp.internal"` is set on all three spike VMs (edge-gw-a on 2026-11-29: new SSH
+  host keys, refreshed over `wg0`, whose peer key stayed the same).
+- NetworkManager 1.58 reset `ip_forward` to 0 at boot after the forward gate had run (RFC F-20).
+  Fixed: NM `ipv4.forwarding=3`, gate `After=NetworkManager.service network-online.target`,
+  `edge-gw.yml` restarts the gate if forwarding is off, Test 2 case 7e = clean reboot.
 - Any cloud-init change on a running VM: the provider reboots it, cloud-init sees a new
   instance and regenerates the SSH host keys; `known_hosts` must be updated
   (`ssh-keygen -R <address>`). cloud-init also writes the VM's own FQDN to `/etc/hosts`, so
