@@ -450,10 +450,11 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   not possible).
 - SDN-generated VNet bridges (`vnetta`, `vnettb`) carry an IPv6 link-local address on the
   host, so the host is present on tenant VLANs; only the host firewall's default input drop
-  keeps it closed there. `vmbr90` itself has none. Open: disable IPv6 on VNet bridges too.
+  keeps it closed there. `vmbr90` itself has none. **Accepted** (operator, 2026-11-28).
 - `SDN.Use` on `/sdn/zones/localnetwork/<bridge>` (needed to attach a NIC) also exposes that
   bridge's full config (addresses, gateway, ports) in the network listing; removing
-  `SDN.Audit` does not change it. Affects `tofu-platform` for `vmbr0` and `vmbr90`. Open: accept as residual.
+  `SDN.Audit` does not change it. Affects `tofu-platform` for `vmbr0` and `vmbr90`. **Accepted** (operator, 2026-11-28: bridge
+  configs are not secret); `tokens-check` allows exactly the bridges a token may attach.
 - The tenant token's `VM.Config.Network` can set `firewall=0` on its own VMs' NICs and edit
   their firewall options. Acceptable in the fully managed model (the MSP runs Tofu), but it
   means the hypervisor layer of INV-05 is only as strong as the tenant Tofu code. Test 1 should
@@ -558,7 +559,7 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
 
 1. ~~`wg-oob` on both hosts~~ (done 2026-11-28).
 2. ~~`firewall` stage on both hosts~~ (done 2026-11-28); next: Test 3 steps 1–3 and 5–6 on both.
-   `tokens` stage on Site A (done 2026-11-28; one open acceptance question, see findings).
+   `tokens` stage on Site A (done 2026-11-28).
    `sdn` stage on Site A (done 2026-11-28).
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.

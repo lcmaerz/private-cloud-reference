@@ -67,10 +67,11 @@ use_token() { # user
 }
 # PVE 9.3 answers some endpoints for any authenticated token with a filtered view instead of
 # 403. Those checks assert that nothing beyond that view comes back.
-leak() { # path kind -> "none" or what leaked
+leak() { # path kind [bridges the token may attach] -> "none" or what leaked
   curl -sk --max-time 8 -H @"$hdr" "$api$1" 2>/dev/null | python3 -I -c '
 import json, sys
 kind = sys.argv[1]
+attachable = set(filter(None, (sys.argv[2] if len(sys.argv) > 2 else "").split(",")))
 try:
     d = json.load(sys.stdin).get("data")
 except ValueError:
@@ -80,12 +81,14 @@ if d is None:
 if kind == "network":
     secret_keys = {"address", "address6", "cidr", "cidr6", "gateway", "gateway6", "netmask",
                    "netmask6", "bridge_ports", "comments", "slaves", "vlan-raw-device"}
-    leaked = sorted({k for e in d for k in e} & secret_keys)
-    leaked += sorted({e.get("iface") for e in d if e.get("type") in ("bridge", "OVSBridge", "vlan", "bond")})
+    # Accepted residual: SDN.Use on a bridge shows the config of that bridge. Anything else leaks.
+    others = [e for e in d if e.get("iface") not in attachable]
+    leaked = sorted({k for e in others for k in e} & secret_keys)
+    leaked += sorted({e.get("iface") for e in others if e.get("type") in ("bridge", "OVSBridge", "vlan", "bond")})
 else:
     allowed = {"allowed-tags", "token-policy"}
     leaked = sorted(set(d) - allowed)
-print(",".join(leaked) if leaked else "none")' "$2"
+print(",".join(leaked) if leaked else "none")' "$2" "${3:-}"
 }
 code() { # path
   c=$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' -H @"$hdr" "$api$1" 2>/dev/null)
@@ -117,7 +120,9 @@ for user in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
     probe)    record probe.tenant_pool 403 "$(code /pools/cloud-ref)"
               record probe.platform_pool 403 "$(code /pools/cloud-ref-platform)" ;;
   esac
-  record "$short.host_network_leak" none "$(leak "/nodes/$node/network" network)"
+  attach=""
+  [ "$short" = platform ] && attach="vmbr0,vmbr90"
+  record "$short.host_network_leak" none "$(leak "/nodes/$node/network" network "$attach")"
   record "$short.cluster_options_leak" none "$(leak /cluster/options options)"
   if [ -n "$foreign" ]; then
     record "$short.non_kit_vm_config" 403 "$(code "/nodes/$node/qemu/$foreign/config")"
