@@ -404,6 +404,9 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/sdn-check.sh` | Host: `vmbr90` VLAN-aware, no port, no address, IPv6 off, VNet bridges up. API (`/access/permissions` per token): tenant may use only its own VNet; platform `vmbr0` + `vmbr90`, no tenant VNet. |
 | `lab/workstation/fetch-tokens.sh` | Moves pending secrets into the login Keychain (service `cloud-ref-pve`, account `<site>/<user>!cloud-ref`) via `security -i` on stdin, then deletes the host copy. |
 | `lab/verify/tokens-check.sh` | Pre-VM part of Test 1 per token over `wg-oob`: own pool 200, other pools and non-kit VMs 403, no host network or cluster-option leak; on the host, the policy refuses no-expiry, no-privsep and > 90 d tokens. Evidence `evidence/tokens-<site>-*.json`. |
+| `tofu/` (`versions.tf`, `providers.tf`, `variables.tf`, `checks.tf`) | OpenTofu ≥ 1.10, `bpg/proxmox` 0.124.0 (lock file committed). `encryption`: `pbkdf2` + `aes_gcm`, `enforced = true` for state and plan. Aliased providers `site_a_tenant` / `site_a_platform` (one per token) on `https://10.90.253.1:8006/`, API token only, no `ssh` block, `insecure = true` (self-signed PVE cert; path is `wg-oob`). `checks.tf`: each token reads its own pool (smoke test, creates nothing). Local state `tofu/terraform.tfstate` (gitignored, ciphertext). |
+| `tofu/run.sh` | Wrapper (bash 3.2): `init-passphrase` generates the state passphrase into the Keychain (`cloud-ref-tofu` / `state-passphrase`) without printing it; otherwise exports `TF_VAR_*` from `.env` (`SITE_A_NODE`, `SITE_A_VM_STORAGE`) and the Keychain (tokens, passphrase) and runs `tofu -chdir=tofu`. |
+| `lab/verify/tofu-state-check.sh` | V-06 state half: state is an encrypted envelope without plaintext resources, no Keychain secret appears in it, wrong passphrase is refused, plan file is not a plain plan archive. |
 | `lab/push-stage.sh` | Workstation runner (bash 3.2): `lab/push-stage.sh site-a\|site-b wg-oob\|status`. reads `.env` (incl. per-site port), copies the bootstrap script to `~/cloud-ref/` on the host over the existing SSH path, runs it as root (`sudo env …` for non-root users, `ssh -t` for the password prompt). |
 | `lab/verify/wg-oob-check.sh` | Workstation check (bash 3.2): `site-a\|site-b`. Passes only if `https://10.90.253.x:8006/` returns 200 **and** SSH to the tunnel address answers with `pve-manager/9.*`. Writes `evidence/wg-oob-<site>-<timestamp>.json`. |
 | `lab/workstation/render-wg-oob.sh` | Workstation (bash 3.2): reads `.env`, fetches each host's `wg-oob` public key over SSH, refuses tailnet/placeholder endpoints, writes gitignored `lab/workstation/wg-oob.conf` (no PrivateKey; the app keeps it). |
@@ -564,6 +567,9 @@ SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror pr
    `tokens` stage on Site A (done 2026-11-28).
    `sdn` stage on Site A (done 2026-11-28).
    `template` stage on Site A (done 2026-11-28: AlmaLinux 10.3, 20261116.0, `x86-64-v3`).
+   `env-provider` (done 2026-11-28): OpenTofu 1.13.10 on the workstation, providers + enforced
+   encryption, smoke test and V-06 state check pass. The lock file has darwin_arm64 hashes only;
+   add others with `tofu providers lock -platform=...` if another machine runs it.
 3. ~~`tailscaled-off`~~: closed as an accepted lab deviation (operator's own tailnet).
    Next: `tokens`, `sdn`, `template` stages.
 4. OpenTofu skeleton for the 3 spike VMs + ipfilter module + inventory script; edge-gw-a Day-0

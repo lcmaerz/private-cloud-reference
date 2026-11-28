@@ -83,3 +83,16 @@ lab/verify/template-check.sh site-a
 ```
 Downloads about 530 MB on the host. To rebuild from a newer image: `qm destroy <vmid>` on the
 host, then re-run (optionally with `TEMPLATE_IMAGE=<dated file name>`).
+
+## OpenTofu (`tofu/`)
+
+```
+brew install opentofu
+tofu/run.sh init-passphrase          # once: state passphrase -> Keychain (keep an offline copy)
+tofu/run.sh init
+tofu/run.sh plan -out=spike.tfplan
+tofu/run.sh apply spike.tfplan
+lab/verify/tofu-state-check.sh spike.tfplan
+```
+Needs `SITE_A_NODE` and `SITE_A_VM_STORAGE` in `.env` and the Site A tokens in the Keychain
+(`lab/workstation/fetch-tokens.sh site-a`).
