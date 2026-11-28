@@ -8,3 +8,4 @@ lab/workstation/*.conf
 *.key
 .DS_Store
 evidence/
+__pycache__/

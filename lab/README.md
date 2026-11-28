@@ -96,3 +96,11 @@ lab/verify/tofu-state-check.sh spike.tfplan
 ```
 Needs `SITE_A_NODE` and `SITE_A_VM_STORAGE` in `.env` and the Site A tokens in the Keychain
 (`lab/workstation/fetch-tokens.sh site-a`).
+
+## Ansible inventory
+
+```
+ansible-inventory -i config/inventory/tofu_inventory.py --graph
+```
+Built from the `topology_contract` OpenTofu output (no static hosts file). Edge gateways are
+reached on `wg0`; everything else jumps through its site's edge gateway.
