@@ -21,8 +21,10 @@ UDP port `SITE_*_WG_OOB_PORT` (default `51821`), while Tailscale stays in place 
 3. **Port forward.** For a host behind a router, forward the wg-oob port to it
    (`lab/router/mikrotik-wg-oob.rsc.example`). A host with its own public IP needs nothing,
    unless the provider runs a firewall in front of it.
-4. **Workstation peer.** Fill the tunnel from `lab/workstation/wg-oob.conf.example` with the
-   host key and endpoint, then activate it.
+4. **Workstation peer.** Run `lab/workstation/render-wg-oob.sh`: it reads the endpoints from
+   `.env`, fetches each host key over SSH and writes `lab/workstation/wg-oob.conf` (gitignored).
+   In the WireGuard app, edit the `wg-oob` tunnel, keep its `PrivateKey` line, replace the
+   rest with that file, then activate it.
 5. **Check.**
    ```
    lab/verify/wg-oob-check.sh site-a
