@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -31,9 +31,11 @@ set +a
 
 case "$site" in
   site-a) target=${SITE_A_SSH:-}; var=SITE_A_SSH; oob_ip=10.90.253.1
-          port=${SITE_A_WG_OOB_PORT:-51821}; port_var=SITE_A_WG_OOB_PORT ;;
+          port=${SITE_A_WG_OOB_PORT:-51821}; port_var=SITE_A_WG_OOB_PORT
+          VM_STORAGE=${SITE_A_VM_STORAGE:-}; PROBE_VMID=${SITE_A_PROBE_VMID:-} ;;
   site-b) target=${SITE_B_SSH:-}; var=SITE_B_SSH; oob_ip=10.90.253.2
-          port=${SITE_B_WG_OOB_PORT:-51821}; port_var=SITE_B_WG_OOB_PORT ;;
+          port=${SITE_B_WG_OOB_PORT:-51821}; port_var=SITE_B_WG_OOB_PORT
+          VM_STORAGE=${SITE_B_VM_STORAGE:-}; PROBE_VMID=${SITE_B_PROBE_VMID:-} ;;
   *) usage ;;
 esac
 case "$port" in
@@ -44,7 +46,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status|firewall|firewall-confirm) ;;
+  wg-oob|status|firewall|firewall-confirm|tokens) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
@@ -53,7 +55,7 @@ if [ -z "$target" ]; then
 fi
 
 vars="WG_OOB_ADDR=$oob_ip/24 WG_OOB_PORT=$port"
-for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP; do
+for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP VM_STORAGE PROBE_VMID TOKEN_DAYS; do
   eval "val=\${$v:-}"
   [ -n "$val" ] && vars="$vars $v=$(printf '%q' "$val")"
 done

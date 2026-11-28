@@ -8,6 +8,7 @@
 #   bootstrap-pve-host.sh wg-oob   Plane 1 tunnel: wg-oob on udp/$WG_OOB_PORT
 #   bootstrap-pve-host.sh firewall          Host firewall split (E-01) with a timed rollback
 #   bootstrap-pve-host.sh firewall-confirm  Keep the firewall: cancel the pending rollback
+#   bootstrap-pve-host.sh tokens            Token policy, pools, roles, users, tokens, ACLs (INV-02)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -20,6 +21,9 @@
 #   FW_TAILSCALE_TEMP    firewall: 1 (default) keeps tailscale0 and udp/41641 open until
 #                        the tailscaled-off card; 0 drops them, which also makes any
 #                        tailscale serve domain on the host unreachable
+#   VM_STORAGE           tokens: storage for kit VM disks (SITE_*_VM_STORAGE)    required for tokens
+#   PROBE_VMID           tokens: probe VM id, default 8150 (site A) / 8250 (site B)
+#   TOKEN_DAYS           tokens: lifetime of new tokens, default 89 (policy max 90)
 #
 # wg-oob rollback: systemctl disable --now wg-quick@wg-oob
 # firewall rollback: automatic unless firewall-confirm runs in time; manual:
@@ -50,6 +54,7 @@ usage: bootstrap-pve-host.sh <stage>
   wg-oob             Plane 1 tunnel: wg-oob on udp/WG_OOB_PORT, default 51821 (needs WG_OOB_ADDR, OPERATOR_WG_PUBKEY)
   firewall           Host firewall split (E-01); rolls back after FW_ROLLBACK_SECS unless confirmed
   firewall-confirm   Keep the firewall: cancel the pending rollback
+  tokens             Token policy, pools, roles, users, privsep tokens, ACLs (needs VM_STORAGE)
   status             Show what the stages have set up
 EOF
 }
@@ -376,6 +381,156 @@ stage_firewall_confirm() {
   fi
 }
 
+# --- tokens: token policy, pools, roles, users, tokens, ACLs (INV-02) ------------------
+# Guest provisioning only: privsep tokens with an expiry, HTTPS API only, no Sys.* and no
+# host SSH. Three pools keep the blast radius apart:
+#   cloud-ref            tenant VMs        (tofu-tenant)
+#   cloud-ref-platform   edge-gw, probe    (tofu-platform)
+#   cloud-ref-templates  clone sources     (both: clone + audit only)
+# VNet ACLs are granted by the sdn stage once the VNets exist.
+# Secrets are written only to /root/cloud-ref/tokens/ (0600) for
+# lab/workstation/fetch-tokens.sh, never printed.
+
+TOKEN_ID="cloud-ref"
+TOKEN_DAYS="${TOKEN_DAYS:-89}"
+TOKEN_MAX_DAYS=90
+VM_STORAGE="${VM_STORAGE:-}"
+PROBE_VMID="${PROBE_VMID:-}"
+TOKEN_DIR="/root/cloud-ref/tokens"
+
+ensure_role() { # role privs
+  if pveum role list --output-format json | python3 -c 'import json,sys; sys.exit(0 if any(r["roleid"]==sys.argv[1] for r in json.load(sys.stdin)) else 1)' "$1"; then
+    pveum role modify "$1" --privs "$2"
+  else
+    pveum role add "$1" --privs "$2"
+    log OK "role $1"
+  fi
+}
+ensure_pool() { # pool comment
+  pveum pool list --output-format json | python3 -c 'import json,sys; sys.exit(0 if any(p["poolid"]==sys.argv[1] for p in json.load(sys.stdin)) else 1)' "$1" \
+    || { pveum pool add "$1" --comment "$2"; log OK "pool $1"; }
+}
+ensure_user() { # userid comment
+  pveum user list --output-format json | python3 -c 'import json,sys; sys.exit(0 if any(u["userid"]==sys.argv[1] for u in json.load(sys.stdin)) else 1)' "$1" \
+    || { pveum user add "$1" --comment "$2"; log OK "user $1 (no password: API tokens only)"; }
+}
+grant() { # path role userid: user and its privsep token both need the ACL (intersection)
+  pveum acl modify "$1" --users "$3" --roles "$2" --propagate 1
+  pveum acl modify "$1" --tokens "$3!$TOKEN_ID" --roles "$2" --propagate 1
+}
+token_state() { # userid -> "missing" | "<expire epoch> <privsep>"
+  pveum user token list "$1" --output-format json 2>/dev/null | python3 -c '
+import json, sys
+for t in json.load(sys.stdin):
+    if t["tokenid"] == sys.argv[1]:
+        print(t.get("expire", 0), t.get("privsep", 0)); break
+else:
+    print("missing")' "$TOKEN_ID"
+}
+ensure_token() { # userid comment
+  local state expire
+  state=$(token_state "$1")
+  if [[ "$state" != "missing" ]]; then
+    expire=${state% *}
+    if (( expire > 0 && expire < $(date +%s) )); then
+      log WARN "$1!$TOKEN_ID expired $(date -d "@$expire" +%F); rotation is the token-rotation card"
+    else
+      log INFO "$1!$TOKEN_ID exists (expires $(date -d "@$expire" +%F)); secret not regenerated"
+    fi
+    return 0
+  fi
+  expire=$(( $(date +%s) + TOKEN_DAYS * 86400 ))
+  install -d -m 700 "$TOKEN_DIR"
+  # The secret goes straight from pveum's JSON into a 0600 file: never in argv, never printed.
+  pveum user token add "$1" "$TOKEN_ID" --privsep 1 --expire "$expire" --comment "$2" --output-format json \
+    | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write(d["value"] + "\n")' "$TOKEN_DIR/$1!$TOKEN_ID.secret"
+  log OK "token $1!$TOKEN_ID (privsep, expires $(date -d "@$expire" +%F)); secret waiting for fetch-tokens.sh"
+}
+
+stage_tokens() {
+  require_root
+  require_pve
+  local site range_lo range_hi
+  site=$(site_name)
+  case "$site" in
+    site-a) range_lo=8100; range_hi=8199; PROBE_VMID=${PROBE_VMID:-8150} ;;
+    site-b) range_lo=8200; range_hi=8299; PROBE_VMID=${PROBE_VMID:-8250} ;;
+    *) die "WG_OOB_ADDR must identify the site (10.90.253.1 or .2)" ;;
+  esac
+  [[ -n "$VM_STORAGE" ]] || die "VM_STORAGE is required (SITE_*_VM_STORAGE in .env)"
+  pvesm status --storage "$VM_STORAGE" >/dev/null 2>&1 || die "storage '$VM_STORAGE' does not exist or is inactive"
+  pvesh get "/storage/$VM_STORAGE" --output-format json | python3 -c 'import json,sys; sys.exit(0 if "images" in json.load(sys.stdin).get("content","") else 1)' \
+    || die "storage '$VM_STORAGE' does not allow VM disks (content 'images')"
+  [[ "$PROBE_VMID" =~ ^[0-9]+$ ]] && (( PROBE_VMID >= range_lo && PROBE_VMID <= range_hi )) \
+    || die "PROBE_VMID must be in $range_lo-$range_hi for $site (got '$PROBE_VMID')"
+  [[ "$TOKEN_DAYS" =~ ^[0-9]+$ ]] && (( TOKEN_DAYS >= 1 && TOKEN_DAYS <= TOKEN_MAX_DAYS )) \
+    || die "TOKEN_DAYS must be 1-$TOKEN_MAX_DAYS (got '$TOKEN_DAYS')"
+
+  # Datacenter token policy first, so the kit's own tokens are created under it.
+  pvesh set /cluster/options --token-policy \
+    "require-expiry=1,max-lifetime=$(( TOKEN_MAX_DAYS * 86400 )),require-privilege-separation=1"
+
+  ensure_pool cloud-ref "cloud-ref: tenant VMs (tofu-tenant)"
+  ensure_pool cloud-ref-platform "cloud-ref: edge gateways and probe (tofu-platform)"
+  ensure_pool cloud-ref-templates "cloud-ref: clone sources"
+
+  local vm_privs="Pool.Allocate,Pool.Audit,VM.Allocate,VM.Audit,VM.Clone,VM.Config.CDROM,VM.Config.CPU,VM.Config.Cloudinit,VM.Config.Disk,VM.Config.HWType,VM.Config.Memory,VM.Config.Network,VM.Config.Options,VM.PowerMgmt,VM.GuestAgent.Audit"
+  ensure_role CloudRefVM "$vm_privs"
+  ensure_role CloudRefStorage "Datastore.AllocateSpace,Datastore.Audit"
+  ensure_role CloudRefNet "SDN.Use"
+  ensure_role CloudRefClone "VM.Clone,VM.Audit"
+  ensure_role CloudRefProbe "VM.PowerMgmt,VM.Audit"
+
+  ensure_user tofu-tenant@pve "cloud-ref: OpenTofu, tenant VMs"
+  ensure_user tofu-platform@pve "cloud-ref: OpenTofu, edge gateways and probe"
+  ensure_user tofu-probe@pve "cloud-ref: drill power control for the probe VM"
+
+  # Tokens before ACLs: --tokens needs the token to exist.
+  ensure_token tofu-tenant@pve "cloud-ref tenant provisioning"
+  ensure_token tofu-platform@pve "cloud-ref platform provisioning"
+  ensure_token tofu-probe@pve "cloud-ref probe power control"
+
+  grant /pool/cloud-ref CloudRefVM tofu-tenant@pve
+  grant /pool/cloud-ref-templates CloudRefClone tofu-tenant@pve
+  grant "/storage/$VM_STORAGE" CloudRefStorage tofu-tenant@pve
+
+  grant /pool/cloud-ref-platform CloudRefVM tofu-platform@pve
+  grant /pool/cloud-ref-templates CloudRefClone tofu-platform@pve
+  grant "/storage/$VM_STORAGE" CloudRefStorage tofu-platform@pve
+  grant /sdn/zones/localnetwork/vmbr0 CloudRefNet tofu-platform@pve
+
+  grant "/vms/$PROBE_VMID" CloudRefProbe tofu-probe@pve
+
+  # Actual state: policy, token flags, and no Sys.* in any token's effective permissions.
+  grep -q '^token-policy:.*require-expiry=1' /etc/pve/datacenter.cfg || die "token policy not in datacenter.cfg"
+  local u state
+  for u in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
+    state=$(token_state "$u")
+    [[ "$state" != "missing" && "${state#* }" == "1" && "${state% *}" -gt 0 ]] \
+      || die "$u!$TOKEN_ID is not a privsep token with an expiry ($state)"
+    if pveum user token permissions "$u" "$TOKEN_ID" --output-format json | grep -q '"Sys\.'; then
+      die "$u!$TOKEN_ID has a Sys.* privilege"
+    fi
+  done
+
+  local pending
+  pending=$(find "$TOKEN_DIR" -maxdepth 1 -type f -name '*.secret' 2>/dev/null | wc -l)
+  cat <<NEXT
+[OK] tokens stage done on $(hostname -s) ($site): policy, 3 pools, 5 roles, 3 users, 3 tokens, ACLs
+     VM storage $VM_STORAGE, probe VMID $PROBE_VMID. VNet ACLs come with the sdn stage.
+
+$pending secret(s) waiting on the host. From the workstation:
+  lab/workstation/fetch-tokens.sh $site     (stores them in the login Keychain, deletes the host copy)
+  lab/verify/tokens-check.sh $site
+NEXT
+}
+
 stage_status() {
   require_root
   if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
@@ -396,6 +551,7 @@ case "${1:-}" in
   wg-oob) stage_wg_oob ;;
   firewall) stage_firewall ;;
   firewall-confirm) stage_firewall_confirm ;;
+  tokens) stage_tokens ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

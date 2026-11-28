@@ -54,3 +54,13 @@ firewall split is also its own card; if the firewall is already enabled, the hos
 prints the three rules the tunnel needs in the meantime.
 
 Rollback on a host: `systemctl disable --now wg-quick@wg-oob`.
+
+## API tokens (`tokens` stage, INV-02)
+
+```
+lab/push-stage.sh site-a tokens            # policy, pools, roles, users, tokens, ACLs
+lab/workstation/fetch-tokens.sh site-a     # secrets -> login Keychain, host copy deleted
+lab/verify/tokens-check.sh site-a          # boundary + policy, writes evidence
+```
+Set `SITE_A_VM_STORAGE` in `.env` first. Re-running is safe: existing tokens are kept
+(their secret can't be shown again); rotation is its own card.
