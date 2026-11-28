@@ -101,6 +101,10 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
   agent {
     enabled = true
     timeout = "5m"
+    # No addresses until the Day-0 path configures it (edge-bootstrap): don't wait for one.
+    wait_for_ip {
+      disabled = true
+    }
   }
 
   network_device = [
