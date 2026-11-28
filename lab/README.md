@@ -126,3 +126,13 @@ lab/verify/edge-nft-check.sh site-a
 ```
 Loads the full `msp-edge` ruleset with a 3-minute rollback that only a fresh SSH connection
 cancels. VLANs per site live in `playbooks/vars/site-<x>.yml`.
+
+## Test 1: negative permission checks
+
+```
+lab/verify/tokens-check.sh site-a     # pools, token policy, host network listing
+lab/verify/test-1.sh site-a           # VM-level write matrix + probe start/stop drill
+```
+Write probes never change a VM: they carry a wrong digest, so a permitted write fails with
+"checksum mismatch" and a forbidden one with 403. The probe drill really starts and stops
+`probe-a-110`.
