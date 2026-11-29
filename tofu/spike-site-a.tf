@@ -202,6 +202,9 @@ resource "proxmox_virtual_environment_vm" "tenant_a_app_01" {
   initialization {
     datastore_id = var.site_a_vm_storage
     interface    = "ide2"
+    # PVE defaults to a dnf upgrade on first boot; tenants have no egress (INV-05), so it
+    # can only fail and leave cloud-init in "error". Patching goes through repo-serve-a.
+    upgrade = false
     ip_config {
       ipv4 {
         address = "10.90.110.21/24"

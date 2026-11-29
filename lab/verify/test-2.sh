@@ -6,6 +6,9 @@
 #                                             manual flush (known gap), broken ruleset at boot
 #                                             (reboots edge-gw-a), clean reboot (gate wins the
 #                                             boot). Each case is restored.
+#   lab/verify/test-2.sh site-a first-boot [n]  step 4: replace tenant-a-app-01 n times (default
+#                                             10) via the two-phase path; first boot must have
+#                                             network and be filtered every time
 #
 # The two layers are tested separately:
 #   hypervisor layer  from tenant-a-app-01 (firewall=1, ipfilter): its packets must never
@@ -378,8 +381,90 @@ fail_closed() {
   finish fail-closed
 }
 
+# --- step 4: first boot with ipfilter ------------------------------------------------
+# Replaces tenant-a-app-01 <cycles> times through the documented two-phase path (E-02):
+# phase 1 (targeted, power_on=false) creates the new VM stopped plus its firewall (the
+# module's replace_triggered_by follows the new NIC MAC); phase 2 (power_on=true) starts it.
+# Per cycle: between the phases the VM is stopped and its <vmid>.fw is complete; after the
+# first boot networking works (address, SSH via the gateway, DNS answered, cloud-init done,
+# NM keyfile non-empty, a single boot) and the hypervisor layer already blocks the WAN.
+# A new NIC MAC per cycle proves each cycle really created a new VM.
+first_boot() {
+  cycles=${1:-10}
+  vmid=8121
+  echo "==> Test 2 first-boot loop for $site ($cycles cycles of $tenant)"
+  fwfile=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n cat /etc/pve/firewall/$vmid.fw" 2>/dev/null)
+  record step4.start.firewall_present yes "$(printf '%s' "$fwfile" | grep -q '^ipfilter: 1' && echo yes || echo no)"
+  mac() { ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n qm config $vmid" 2>/dev/null | sed -n 's/^net0: [a-z]*=\([0-9A-Fa-f:]*\),.*/\1/p'; }
+  prev=$(mac)
+  n=1
+  while [ $n -le "$cycles" ]; do
+    p="step4.cycle$(printf '%02d' $n)"
+    t0=$(date +%s)
+    tofu/run.sh apply -auto-approve -input=false -no-color -var power_on=false \
+      -replace=proxmox_virtual_environment_vm.tenant_a_app_01 \
+      -target=proxmox_virtual_environment_vm.tenant_a_app_01 -target=module.tenant_a_app_01_firewall \
+      > "$tmpd/p1.log" 2>&1
+    record "$p.phase1_apply" 0 "$?"
+    cur=$(mac)
+    record "$p.new_vm_instance" yes "$([ -n "$cur" ] && [ "$cur" != "$prev" ] && echo yes || echo "no ($cur)")"
+    prev=$cur
+    h=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n bash -s" 2>/dev/null <<EOF
+echo status=\$(qm status $vmid | awk '{print \$2}')
+f=/etc/pve/firewall/$vmid.fw
+echo fw_enable=\$(grep -c '^enable: 1' \$f 2>/dev/null)
+echo fw_ipfilter=\$(grep -c '^ipfilter: 1' \$f 2>/dev/null)
+echo fw_ipset=\$(sed -n '/^\[IPSET ipfilter-net0\]/,/^\[/p' \$f 2>/dev/null | grep -c '^$t_ip')
+echo nic_fw=\$(qm config $vmid | grep -c '^net0:.*firewall=1')
+EOF
+)
+    record "$p.between_phases.stopped" stopped "$(val "$h" status)"
+    record "$p.between_phases.firewall" "1/1/1/1" "$(val "$h" fw_enable)/$(val "$h" fw_ipfilter)/$(val "$h" fw_ipset)/$(val "$h" nic_fw)"
+    tofu/run.sh apply -auto-approve -input=false -no-color -var power_on=true > "$tmpd/p2.log" 2>&1
+    record "$p.phase2_apply" 0 "$?"
+    ssh-keygen -R "$t_ip" >/dev/null 2>&1
+    i=0; up=no
+    while [ $i -lt 36 ]; do
+      [ "$(on "$tenant" 'echo up=yes' | sed -n 's/^up=//p')" = yes ] && { up=yes; break; }
+      sleep 5; i=$((i + 1))
+    done
+    record "$p.ssh_via_gateway" yes "$up"
+    if [ "$up" = yes ]; then
+      r=$(on "$tenant" "timeout 300 cloud-init status --wait >/dev/null 2>&1
+echo ci=\$(cloud-init status | sed -n 's/^status: //p')
+echo addr=\$(ip -4 -o addr show dev eth0 | awk '{print \$4}' | head -1)
+echo keyfile=\$(find /etc/NetworkManager/system-connections -name 'cloud-init-eth0*' -size +0 | wc -l)
+echo boots=\$(journalctl --list-boots -q 2>/dev/null | wc -l)
+echo dns=\$(python3 -c '
+import socket, struct
+q = struct.pack(\"!HHHHHH\", 0x4b1d, 0x0100, 1, 0, 0, 0)
+for l in \"$gw.msp.internal\".split(\".\"): q += bytes([len(l)]) + l.encode()
+q += b\"\\x00\\x00\\x01\\x00\\x01\"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(q, (\"10.90.$vlan.1\", 53))
+try: r = s.recv(512); print(socket.inet_ntoa(r[-4:]))
+except socket.timeout: print(\"timeout\")')
+echo wan=\$(curl -s -m4 -o /dev/null https://1.1.1.1 && echo open || echo blocked)")
+      record "$p.cloud_init" done "$(val "$r" ci)"
+      record "$p.address" "$t_ip/24" "$(val "$r" addr)"
+      record "$p.nm_keyfile_written" 1 "$(val "$r" keyfile)"
+      record "$p.single_boot" 1 "$(val "$r" boots)"
+      record "$p.dns_on_gateway" "10.90.$vlan.1" "$(val "$r" dns)"
+      record "$p.wan_blocked" blocked "$(val "$r" wan)"
+    else
+      sed -n '/Error/,+5p' "$tmpd/p1.log" "$tmpd/p2.log" | head -20
+    fi
+    echo "        cycle $n: $(( $(date +%s) - t0 )) s"
+    n=$((n + 1))
+  done
+  tofu/run.sh plan -detailed-exitcode -input=false -no-color -var power_on=true > "$tmpd/plan.log" 2>&1
+  record step4.end.no_drift 0 "$?"
+  finish first-boot
+}
+
 case "$part" in
   isolation) isolation ;;
   fail-closed) fail_closed ;;
-  *) echo "usage: $0 site-a isolation|fail-closed" >&2; exit 2 ;;
+  first-boot) first_boot "${3:-10}" ;;
+  *) echo "usage: $0 site-a isolation|fail-closed|first-boot [cycles]" >&2; exit 2 ;;
 esac
