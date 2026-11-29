@@ -17,6 +17,9 @@ table inet msp-edge {
   # Named counters for the drills (Test 2 step 6: the gateway layer must count the drops).
   counter input_drop {}
   counter forward_drop {}
+{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) %}
+  counter {{ f.name }} {}
+{% endfor %}
 {% for v in edge_vlans %}
   counter vlan{{ v.id }}_input_drop {}
   counter vlan{{ v.id }}_to_private {}
@@ -54,7 +57,15 @@ table inet msp-edge {
     type filter hook forward priority filter; policy drop;
     ct state established,related accept
     ct state invalid drop
-    # Zero direct workload egress (INV-05): nothing is allowed yet; each path is counted.
+    # Zero direct workload egress (INV-05). The only exceptions are listed per site
+    # (vars/site-*.yml) and counted under their own names; everything else is dropped.
+{% for f in edge_wan_egress | default([]) %}
+    iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname $WAN {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+{% endfor %}
+{% for f in edge_internal_flows | default([]) %}
+    iifname "{{ trunk_if }}.{{ f.from_vlan }}" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.to_vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+{% endfor %}
+    # Zero direct workload egress (INV-05): every other path is counted and dropped.
 {% for v in edge_vlans %}
     iifname "{{ trunk_if }}.{{ v.id }}" ip daddr @private_v4 counter name "vlan{{ v.id }}_to_private" drop
     iifname "{{ trunk_if }}.{{ v.id }}" oifname $WAN counter name "vlan{{ v.id }}_to_wan" drop
@@ -65,4 +76,14 @@ table inet msp-edge {
   chain output {
     type filter hook output priority filter; policy accept;
   }
+{% if edge_wan_egress | default([]) | length > 0 %}
+
+  # The WAN exceptions leave with the gateway's address (its WAN NIC's ipfilter admits no other).
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+{% for f in edge_wan_egress %}
+    oifname $WAN ip saddr {{ f.src }} masquerade
+{% endfor %}
+  }
+{% endif %}
 }

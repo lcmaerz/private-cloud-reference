@@ -327,7 +327,11 @@ enrolment, `reenroll` for outages > 7 days, intermediate renewal before 1 year.
 snapshot dates (`staging` → `prod`). `repo_gpgcheck` does **not** stop update withholding (replayed
 old metadata): Sprint 2 adds a snapshot-freshness check + stale-mirror alert. Site B guests pull
 from Site A over `wg0` (accepted lab coupling). Freshly rebuilt `edge-gw-a`/`repo-sync-a` patch
-from upstream (documented exception).
+from upstream (documented exception). As built 2026-11-29 (Site A, `playbooks/repo.yml`): curated
+mirror, daily snapshot 03:00 into `staging`, `prod` by promotion
+(`ansible-playbook playbooks/repo.yml -e promote=staging`, weekly), clients flag > 9 days as stale.
+The mirror key is generated on repo-sync-a; its public part lives in the gitignored
+`lab/workstation/repo/`. Site B clients: follow-up.
 
 ### Backups and audit
 - pbs-b: per-tenant namespaces, `DatastoreBackup`-only tokens, **one PBS storage definition per
@@ -456,6 +460,10 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/workstation/pki-root.sh` | Offline root: `init` (EC P-256, 10 y, encrypted, passphrase generated into the Keychain), `sign site-a\|site-b <csr> <crt>` (intermediate from a fixed template), `cert`. |
 | `playbooks/pki.yml` | CAs: verified step-ca/step-cli RPMs pushed (no egress; `disablerepo: *`), key and passwords generated on the CA, CSR signed by the root on the workstation, JWK provisioner, `ca.json` with per-site policy and 7-day cap, `step-ca` on 443. Platform hosts: root trust, host certificate from a one-time token, hourly renewal timer. Idempotent. |
 | `lab/verify/pki-check.sh` | 57 checks with `--drill`: root offline, intermediate constraints, per-site policy refusals, host certificates and renewal, S-02 drill (ca-a down). |
+| `tofu/repo.tf` | `repo-sync-a` 8113 and `repo-serve-a` 8111 (VLAN 101, platform). Firewalls: sync out 443 anywhere + SSH to serve; serve in 80 from Site A ranges + SSH from gateway and sync. Tenant and ca-a firewalls allow out 80 to `.11`. |
+| `playbooks/vars/site-a.yml` exceptions | `edge_wan_egress` (repo-sync-a 443, masqueraded, counter `repo_sync_wan`), `edge_internal_flows` (VLAN 110/120 → repo-serve-a:80, counters `vlan1x0_to_repo`), `edge_dns_recursive` (repo-sync-a). The only forwarding the gateway does. |
+| `playbooks/repo.yml` | Package list from the clients; repo-sync-a: HTTPS mirrors, tools, mirror key and push key generated there, `cloud-ref-repo sync\|promote\|push\|status`, daily timer; repo-serve-a: push account bound to `cloud-ref-repo-receive` (signature check, atomic swap), nginx from its own snapshot, GET only; clients: mirror as the only repo, both checks, freshness timer. |
+| `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
 | `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
 | `tofu/spike-site-b.tf` | `edge-gw-b` 8201 (platform, `tier-edge`) from template 8290: WAN `vmbr0` on the Site B LAN (`SITE_B_EDGE_WAN_ADDR`, router forwards `SITE_B_WG0_PORT`), trunk `vmbr90` `201;202;210`. WAN NIC firewall: in only the `wg0` port (+ Day-0 SSH from `OPERATOR_LAN_IP` while `edge_b_day0_ssh`); out the LAN gateway, DROP all private ranges, then public (F-25). Site B providers `site_b_tenant`/`site_b_platform` on `10.90.253.2`. The contract carries `wg0_port`/`wg0_endpoint` per edge gateway (additive, schema 1). |
 | `lab/router/mikrotik-edge-gw-b.rsc.example` | dst-nat of `SITE_B_WG0_PORT` on the public address to edge-gw-b + LAN hairpin; filled copy gitignored. |
@@ -580,6 +588,14 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   temporary one (which would have removed E-01 routing).
 - PBS has no login for the operator yet (root has no password); tokens and namespaces come
   with `pbs-keys`.
+
+**Lab findings (repo-split, 2026-11-29):**
+- RFC F-41 (AlmaLinux mirrorlist hands out HTTP mirrors; `?protocol=https`), F-42 (Smallstep
+  RPMs unsigned: `extras` repo with signed metadata). `dnf makecache` needs `-y` to import the
+  Ansible-supplied keys non-interactively. nginx on EL10: `limit_except` only inside `location`;
+  `tar` keeps the sender's 0750 dir modes, so the receive script makes the tree world-readable.
+- edge-gw-a now forwards for the first time (repo-sync-a out, tenants to the mirror); Test 2
+  isolation still passes.
 
 **Lab findings (pki-split, 2026-11-29):**
 - First real `tofu/run.sh up` after the fix: phase 1 created only ca-a/ca-b and their firewalls;

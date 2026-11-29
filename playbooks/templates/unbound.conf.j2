@@ -24,6 +24,11 @@ server:
     access-control: 10.90.{{ v.id }}.0/24 allow
     access-control-view: 10.90.{{ v.id }}.0/24 vlan{{ v.id }}
 {% endfor %}
+{% for r in edge_dns_recursive | default([]) %}
+    # More specific than its VLAN: may resolve internet names (repo-split).
+    access-control: {{ r.address }}/32 allow
+    access-control-view: {{ r.address }}/32 recursive{{ r.vlan }}
+{% endfor %}
 
 {% for v in edge_vlans %}
 view:
@@ -33,6 +38,17 @@ view:
     local-zone: "msp.internal." static
     local-data: "{{ inventory_hostname }}.msp.internal. A 10.90.{{ v.id }}.1"
 {% for h in vlan_hosts[v.id | string] | default([]) %}
+    local-data: "{{ h.name }}.msp.internal. A {{ h.address }}"
+{% endfor %}
+
+{% endfor %}
+{% for r in edge_dns_recursive | default([]) %}
+view:
+    name: "recursive{{ r.vlan }}"
+    view-first: yes
+    local-zone: "msp.internal." static
+    local-data: "{{ inventory_hostname }}.msp.internal. A 10.90.{{ r.vlan }}.1"
+{% for h in vlan_hosts[r.vlan | string] | default([]) %}
     local-data: "{{ h.name }}.msp.internal. A {{ h.address }}"
 {% endfor %}
 

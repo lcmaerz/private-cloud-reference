@@ -90,6 +90,7 @@ module "ca_a_firewall" {
     { type = "out", proto = "udp", dport = "53", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "DNS on edge-gw-a" },
     { type = "out", proto = "tcp", dport = "53", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "DNS on edge-gw-a" },
     { type = "out", proto = "udp", dport = "123", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "NTP on edge-gw-a" },
+    { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a" },
   ]
 }
 

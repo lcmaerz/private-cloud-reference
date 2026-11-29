@@ -1,0 +1,499 @@
+# repo.yml: Site A package mirror (card repo-split, R-02, V-06).
+#
+#   ansible-playbook playbooks/repo.yml                     build, sync, push, serve, clients
+#   ansible-playbook playbooks/repo.yml -e promote=staging  promote a snapshot to prod (or a date)
+#
+# repo-sync-a (internet on tcp/443 only, through edge-gw-a): daily dated snapshot of the
+#   curated package set (everything installed on the Site A clients + repo_extra_packages,
+#   newest versions with dependencies, each RPM checked against the AlmaLinux 10 key) as
+#   repository `almalinux`, plus `extras` with the workstation-verified Smallstep RPMs (not
+#   GPG-signed: their integrity rests on the signed metadata). repomd.xml of each is signed
+#   with the mirror key generated on repo-sync-a. `staging` -> newest snapshot; `prod` moves
+#   only by promotion. Then a one-way push: a tar stream over SSH to repo-serve-a, where the
+#   key may run nothing but the receive script.
+# repo-serve-a (no internet): the receive script unpacks into a fresh tree, checks every
+#   repomd signature with the mirror's public key and only then swaps the tree in. nginx
+#   (installed from its own received snapshot) serves it read-only on :80.
+# Clients (Site A AlmaLinux guests except edge-gw-a and repo-sync-a, which patch from
+#   upstream): the mirror's prod snapshot is their only repository, gpgcheck=1 (AlmaLinux key)
+#   and repo_gpgcheck=1 (mirror key from Ansible, never from the mirror itself), and a daily
+#   freshness check: signed metadata older than 9 days is logged as stale (withholding or a
+#   forgotten promotion; repo_gpgcheck alone accepts replayed old metadata).
+- name: Package list from the clients
+  # Site A AlmaLinux guests that use the mirror: all but edge-gw-a and repo-sync-a (they
+  # patch from upstream) and the probe (powered off, drills only).
+  hosts: "site_a:!role_edge_gw:!role_repo_sync:!role_probe"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Group them as repo_clients
+      ansible.builtin.group_by:
+        key: repo_clients
+      changed_when: false
+
+    - name: Installed package names
+      ansible.builtin.command: rpm -qa --qf '%{NAME}\n'
+      register: installed
+      changed_when: false
+
+- name: Mirror receive side (repo-serve-a)
+  hosts: role_repo_serve
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Push account (receives only)
+      ansible.builtin.user:
+        name: repopush
+        system: true
+        shell: /bin/bash
+        home: /var/lib/repopush
+        create_home: true
+
+    - name: Mirror config directory
+      ansible.builtin.file:
+        path: /etc/cloud-ref-repo
+        state: directory
+        mode: "0755"
+
+    - name: SSH directory of the push account
+      ansible.builtin.file:
+        path: /var/lib/repopush/.ssh
+        state: directory
+        owner: repopush
+        group: repopush
+        mode: "0700"
+
+    - name: Mirror tree owned by the push account
+      ansible.builtin.file:
+        path: /srv/repo
+        state: directory
+        owner: repopush
+        group: repopush
+        mode: "0755"
+
+    - name: Mirror public key for the receive check
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
+        dest: /etc/cloud-ref-repo/mirror.pub.asc
+        mode: "0644"
+      when: lookup('ansible.builtin.fileglob', playbook_dir ~ '/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror') | length > 0
+
+    - name: Receive script (forced command for the push key)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-repo-receive
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Managed by repo.yml. The only thing the push key can run: a tar stream on stdin
+          # becomes the new mirror tree, but only after every repository metadata signature
+          # checks out against the mirror key installed by Ansible.
+          set -euo pipefail
+          umask 022
+          new=/srv/repo/tree.$(date +%s).$$
+          mkdir "$new"
+          trap 'rm -rf "$new"' ERR
+          tar -C "$new" --no-same-owner --no-same-permissions -xf -
+          # Public package data: readable by the web server whatever modes the sender had.
+          chmod -R u+rwX,go+rX,go-w "$new"
+          keyring=$(mktemp); trap 'rm -f "$keyring"; rm -rf "$new"' ERR
+          gpg --batch --yes --dearmor -o "$keyring" /etc/cloud-ref-repo/mirror.pub.asc
+          n=0
+          for m in "$new"/snapshots/*/*/repodata/repomd.xml; do
+            gpgv --keyring "$keyring" "$m.asc" "$m" 2>/dev/null || { echo "bad signature: ${m#$new/}" >&2; exit 1; }
+            n=$((n + 1))
+          done
+          rm -f "$keyring"
+          [ "$n" -gt 0 ] || { echo "no signed repositories in the push" >&2; exit 1; }
+          # Plain readlink: `readlink -f` returns the path itself when live does not exist yet,
+          # which would make the new link look like the old tree.
+          old=$(readlink /srv/repo/live 2>/dev/null || true)
+          ln -sfn "$new" /srv/repo/live.tmp && mv -T /srv/repo/live.tmp /srv/repo/live
+          if [ -n "$old" ] && [ -d "$old" ] && [ "$old" != "$new" ]; then rm -rf "$old"; fi
+          # Earlier trees that never went live (an interrupted receive) are not kept either.
+          for t in /srv/repo/tree.*; do [ "$t" = "$new" ] || rm -rf "$t"; done
+          logger -t cloud-ref-repo-receive "new mirror tree $(basename "$new"): $n signed repositories"
+          echo "received $n signed repositories"
+
+- name: Mirror sync side (repo-sync-a)
+  hosts: role_repo_sync
+  become: true
+  gather_facts: false
+  vars:
+    serve_ip: "{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}"
+    repo_extra_packages: [nginx, tar, gnupg2]
+    clients_packages: >-
+      {{ groups['repo_clients'] | map('extract', hostvars, ['installed', 'stdout_lines']) | flatten | unique | sort }}
+    pkgs: "{{ playbook_dir }}/../lab/workstation/pki/pkgs"
+  tasks:
+    - name: Upstream over HTTPS only (the mirrorlist hands out http mirrors unless asked; only 443 gets out)
+      ansible.builtin.shell: |
+        set -eu
+        n=0
+        for f in /etc/yum.repos.d/almalinux*.repo; do
+          if grep -qE '^mirrorlist=https://mirrors.almalinux.org/mirrorlist/[^?]*$' "$f"; then
+            sed -i -E 's|^(mirrorlist=https://mirrors.almalinux.org/mirrorlist/[^?]*)$|\1?protocol=https|' "$f"; n=$((n + 1))
+          fi
+        done
+        echo "$n"
+      register: https_only
+      changed_when: https_only.stdout | trim != '0'
+
+    - name: "Tools (repo-sync-a patches from upstream: documented exception)"
+      ansible.builtin.dnf:
+        name: [createrepo_c, dnf-plugins-core, gnupg2, tar]
+        state: present
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop: [/etc/cloud-ref-repo, /var/lib/cloud-ref-repo, /srv/repo, /srv/repo/snapshots, /srv/repo/extras-in]
+
+    - name: Mirror signing key, generated here (RSA 3072, 2 years)
+      ansible.builtin.shell: |
+        set -eu
+        export GNUPGHOME=/var/lib/cloud-ref-repo/gnupg
+        install -d -m 700 "$GNUPGHOME"
+        gpg --batch --quiet --passphrase '' --quick-gen-key "cloud-ref package mirror (repo-sync-a)" rsa3072 sign 2y
+        gpg --batch --armor --export > /etc/cloud-ref-repo/mirror.pub.asc
+      args:
+        creates: /etc/cloud-ref-repo/mirror.pub.asc
+
+    - name: Mirror public key to the workstation (for the clients and the receive check)
+      ansible.builtin.fetch:
+        src: /etc/cloud-ref-repo/mirror.pub.asc
+        dest: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
+        flat: true
+
+    - name: Push key, generated here
+      ansible.builtin.command: ssh-keygen -q -t ed25519 -N "" -C "cloud-ref mirror push (repo-sync-a)" -f /var/lib/cloud-ref-repo/push_ed25519
+      args:
+        creates: /var/lib/cloud-ref-repo/push_ed25519
+
+    - name: Read the push public key
+      ansible.builtin.slurp:
+        src: /var/lib/cloud-ref-repo/push_ed25519.pub
+      register: pushpub
+
+    - name: Push key on repo-serve-a, bound to the receive command
+      delegate_to: "{{ groups['role_repo_serve'][0] }}"
+      ansible.builtin.copy:
+        dest: /var/lib/repopush/.ssh/authorized_keys
+        owner: repopush
+        group: repopush
+        mode: "0600"
+        content: |
+          # Managed by repo.yml: repo-sync-a may only push a mirror tree.
+          restrict,command="/usr/local/sbin/cloud-ref-repo-receive",from="{{ cloud_ref.address }}" {{ pushpub.content | b64decode | trim }}
+
+    - name: Mirror public key on repo-serve-a (receive check)
+      delegate_to: "{{ groups['role_repo_serve'][0] }}"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
+        dest: /etc/cloud-ref-repo/mirror.pub.asc
+        mode: "0644"
+
+    - name: Package list (clients' installed packages + extras)
+      ansible.builtin.copy:
+        dest: /etc/cloud-ref-repo/packages.txt
+        mode: "0644"
+        content: "{{ (clients_packages + repo_extra_packages) | unique | reject('match', '^gpg-pubkey$') | sort | join('\n') }}\n"
+
+    - name: Extras (workstation-verified Smallstep RPMs)
+      ansible.builtin.copy:
+        src: "{{ pkgs }}/{{ item }}"
+        dest: /srv/repo/extras-in/
+        mode: "0644"
+      loop: [certificates/step-ca-0.30.2-1.x86_64.rpm, cli/step-cli-0.31.0-1.x86_64.rpm]
+
+    - name: Mirror tool
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-repo
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Managed by repo.yml.  cloud-ref-repo sync | promote <YYYY-MM-DD|staging> | push | status
+          set -euo pipefail
+          export GNUPGHOME=/var/lib/cloud-ref-repo/gnupg
+          R=/srv/repo; S=$R/snapshots; KEEP=14
+          sign() { rm -f "$1/repodata/repomd.xml.asc"; gpg --batch --quiet --armor --detach-sign -o "$1/repodata/repomd.xml.asc" "$1/repodata/repomd.xml"; }
+          case "${1:-}" in
+            sync)
+              d=$(date -u +%F); t=$S/$d.tmp; rm -rf "$t"; mkdir -p "$t/almalinux/Packages" "$t/extras/Packages"
+              prev=$(ls -1d $S/????-??-?? 2>/dev/null | tail -1 || true)
+              # Start from the previous snapshot (hard links), then fetch what is new.
+              [ -n "$prev" ] && cp -al "$prev/almalinux/Packages/." "$t/almalinux/Packages/" 2>/dev/null || true
+              # Only names BaseOS/AppStream carry (the Smallstep RPMs and local packages are not).
+              avail=$(dnf -q repoquery --available --repo baseos --repo appstream --qf '%{name}\n' \
+                $(cat /etc/cloud-ref-repo/packages.txt) 2>/dev/null | sort -u)
+              dnf -q download --resolve --alldeps --repo baseos --repo appstream \
+                --destdir "$t/almalinux/Packages" $avail >/dev/null
+              # Newest version per package only.
+              dnf -q repomanage --old --keep 1 "$t/almalinux/Packages" 2>/dev/null | xargs -r rm -f
+              # Every package must carry a valid AlmaLinux 10 signature.
+              bad=$(rpmkeys --checksig "$t"/almalinux/Packages/*.rpm 2>&1 | grep -vc ': digests signatures OK$' || true)
+              [ "$bad" = 0 ] || { echo "$bad package(s) without a valid AlmaLinux signature" >&2; rm -rf "$t"; exit 1; }
+              cp -a /srv/repo/extras-in/*.rpm "$t/extras/Packages/"
+              rev=$(date -u +%s)
+              for r in almalinux extras; do createrepo_c -q --revision "$rev" "$t/$r"; sign "$t/$r"; done
+              echo "$d $rev" > "$t/SNAPSHOT"
+              rm -rf "$S/$d"; mv "$t" "$S/$d"
+              ln -sfn "snapshots/$d" "$R/staging"
+              [ -e "$R/prod" ] || ln -sfn "snapshots/$d" "$R/prod"
+              # Retention: the newest $KEEP snapshots, and whatever prod points at.
+              p=$(readlink "$R/prod")
+              ls -1d $S/????-??-?? | head -n -$KEEP | while read -r o; do [ "snapshots/$(basename "$o")" = "$p" ] || rm -rf "$o"; done
+              logger -t cloud-ref-repo "snapshot $d: $(ls "$S/$d/almalinux/Packages" | wc -l) packages, staging -> $d"
+              echo "snapshot $d ($(ls "$S/$d/almalinux/Packages" | wc -l) packages); staging -> $d; prod -> $(readlink "$R/prod")" ;;
+            promote)
+              tgt=${2:?promote <YYYY-MM-DD|staging>}
+              [ "$tgt" = staging ] && tgt=$(basename "$(readlink "$R/staging")")
+              [ -d "$S/$tgt" ] || { echo "no snapshot $tgt" >&2; exit 1; }
+              ln -sfn "snapshots/$tgt" "$R/prod"
+              logger -t cloud-ref-repo "prod -> $tgt"; echo "prod -> $tgt" ;;
+            push)
+              tar -C "$R" -cf - snapshots staging prod | ssh -i /var/lib/cloud-ref-repo/push_ed25519 \
+                -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/var/lib/cloud-ref-repo/known_hosts \
+                repopush@{{ serve_ip }} ;;
+            status) echo "staging -> $(readlink "$R/staging" 2>/dev/null)"; echo "prod -> $(readlink "$R/prod" 2>/dev/null)" ;;
+            *) echo "usage: cloud-ref-repo sync | promote <YYYY-MM-DD|staging> | push | status" >&2; exit 2 ;;
+          esac
+
+    - name: Daily sync and push
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/cloud-ref-repo-sync.{{ item.u }}"
+        mode: "0644"
+        content: "{{ item.c }}"
+      loop:
+        - u: service
+          c: |
+            # Managed by repo.yml
+            [Unit]
+            Description=cloud-ref: daily mirror snapshot and one-way push
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/cloud-ref-repo sync
+            ExecStart=/usr/local/sbin/cloud-ref-repo push
+        - u: timer
+          c: |
+            # Managed by repo.yml
+            [Unit]
+            Description=cloud-ref: daily mirror snapshot
+            [Timer]
+            OnCalendar=*-*-* 03:00:00
+            RandomizedDelaySec=15min
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+      register: syncunits
+
+    - name: Sync timer
+      ansible.builtin.systemd_service:
+        name: cloud-ref-repo-sync.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ syncunits.changed }}"
+
+    - name: First snapshot (only if none exists yet)
+      ansible.builtin.shell: |
+        set -eu
+        ls -d /srv/repo/snapshots/????-??-?? >/dev/null 2>&1 && exit 0
+        /usr/local/sbin/cloud-ref-repo sync
+      register: first
+      changed_when: "'snapshot' in first.stdout"
+
+    - name: Promotion (on request)
+      when: promote is defined
+      ansible.builtin.command: /usr/local/sbin/cloud-ref-repo promote {{ promote }}
+      changed_when: true
+
+    - name: Push to repo-serve-a
+      ansible.builtin.command: /usr/local/sbin/cloud-ref-repo push
+      register: pushed
+      changed_when: true
+
+- name: Mirror serve side (repo-serve-a)
+  hosts: role_repo_serve
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Mirror key for dnf
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
+        dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+        mode: "0644"
+
+    - name: nginx from the received snapshot (local file repository, both signatures checked)
+      ansible.builtin.shell: |
+        set -eu
+        rpm -q nginx >/dev/null 2>&1 && exit 0
+        dnf -y -q --disablerepo='*' \
+          --repofrompath=cloudref-local,file:///srv/repo/live/prod/almalinux \
+          --setopt=cloudref-local.gpgcheck=1 --setopt=cloudref-local.repo_gpgcheck=1 \
+          --setopt=cloudref-local.gpgkey="file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror" \
+          install nginx
+        echo installed
+      register: ngx
+      changed_when: "'installed' in ngx.stdout"
+
+    - name: nginx serves the mirror read-only on :80
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/cloud-ref-mirror.conf
+        mode: "0644"
+        content: |
+          # Managed by repo.yml
+          server {
+              listen 80 default_server;
+              server_name repo-serve-a.msp.internal 10.90.101.11;
+              root /srv/repo/live;
+              autoindex off;
+              location / {
+                  limit_except GET { deny all; }
+                  try_files $uri =404;
+              }
+          }
+      register: ngxconf
+
+    - name: No stock default server (it would shadow the mirror)
+      ansible.builtin.lineinfile:
+        path: /etc/nginx/nginx.conf
+        regexp: '^(\s*)listen\s+80 default_server;'
+        line: '        listen 80;'
+        backrefs: true
+      register: ngxdef
+
+    - name: SELinux may read the mirror tree
+      ansible.builtin.shell: |
+        if command -v semanage >/dev/null; then
+          semanage fcontext -l | grep -q '^/srv/repo(/.\*)?' || semanage fcontext -a -t httpd_sys_content_t '/srv/repo(/.*)?'
+          restorecon -R /srv/repo
+        else
+          # No policycoreutils-python-utils: label directly; new trees inherit it from /srv/repo.
+          chcon -R -t httpd_sys_content_t /srv/repo
+        fi
+      changed_when: false
+
+    - name: nginx running
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: "{{ (ngxconf.changed or ngxdef.changed) | ternary('restarted', 'started') }}"
+
+- name: Mirror clients
+  hosts: repo_clients
+  become: true
+  gather_facts: false
+  vars:
+    mirror: "http://{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}/prod"
+  tasks:
+    - name: Mirror key
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
+        dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+        mode: "0644"
+
+    - name: The mirror is the only repository
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/cloud-ref.repo
+        mode: "0644"
+        content: |
+          # Managed by repo.yml: Site A package mirror (repo-serve-a), prod snapshot.
+          [cloud-ref-almalinux]
+          name=cloud-ref mirror: AlmaLinux 10 (curated)
+          baseurl={{ mirror }}/almalinux/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          enabled=1
+
+          # Smallstep RPMs are not GPG-signed: their integrity rests on the signed metadata.
+          [cloud-ref-extras]
+          name=cloud-ref mirror: extras
+          baseurl={{ mirror }}/extras/
+          gpgcheck=0
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          enabled=1
+
+    - name: Upstream repositories off (no egress anyway)
+      ansible.builtin.shell: |
+        set -eu
+        for f in /etc/yum.repos.d/almalinux*.repo; do
+          [ -e "$f" ] || continue
+          sed -i 's/^enabled=1/enabled=0/' "$f"
+        done
+        grep -l '^enabled=1' /etc/yum.repos.d/almalinux*.repo 2>/dev/null | wc -l
+      register: upstream
+      changed_when: false
+      failed_when: upstream.stdout | trim != '0'
+
+    - name: Freshness check (signed metadata older than 9 days = stale)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-repo-freshness
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Managed by repo.yml. repo_gpgcheck accepts replayed old metadata; this does not.
+          set -uo pipefail
+          # CLOUD_REF_REPO_MAX_AGE (seconds) only for drills; the timer uses the 9-day default.
+          max=${CLOUD_REF_REPO_MAX_AGE:-$((9 * 86400))}; now=$(date +%s); rc=0
+          tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+          gpg --batch --yes --dearmor -o "$tmp/k" /etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          for r in almalinux extras; do
+            u="{{ mirror }}/$r/repodata/repomd.xml"
+            if ! curl -fsS -m 15 -o "$tmp/m" "$u" || ! curl -fsS -m 15 -o "$tmp/m.asc" "$u.asc" || ! gpgv --keyring "$tmp/k" "$tmp/m.asc" "$tmp/m" 2>/dev/null; then
+              echo "repo=$r state=unverifiable"; logger -t cloud-ref-repo-freshness -p user.warning "mirror $r: metadata missing or not signed by the mirror key"; rc=1; continue
+            fi
+            rev=$(sed -n 's:.*<revision>\([0-9]*\)</revision>.*:\1:p' "$tmp/m" | head -1)
+            age=$(( (now - ${rev:-0}) / 3600 ))
+            if [ $((now - ${rev:-0})) -gt $max ]; then
+              echo "repo=$r age_h=$age state=stale"; logger -t cloud-ref-repo-freshness -p user.warning "mirror $r is stale: signed metadata ${age} h old (max $((max / 3600)) h)"; rc=1
+            else
+              echo "repo=$r age_h=$age state=fresh"
+            fi
+          done
+          exit $rc
+
+    - name: Daily freshness timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/cloud-ref-repo-freshness.{{ item.u }}"
+        mode: "0644"
+        content: "{{ item.c }}"
+      loop:
+        - u: service
+          c: |
+            # Managed by repo.yml
+            [Unit]
+            Description=cloud-ref: is the package mirror fresh?
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/cloud-ref-repo-freshness
+        - u: timer
+          c: |
+            # Managed by repo.yml
+            [Unit]
+            Description=cloud-ref: daily mirror freshness check
+            [Timer]
+            OnCalendar=daily
+            RandomizedDelaySec=1h
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+      register: freshunits
+
+    - name: Freshness timer on
+      ansible.builtin.systemd_service:
+        name: cloud-ref-repo-freshness.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ freshunits.changed }}"
+
+    - name: Actual state (metadata verifies, mirror is fresh, upstream unreachable)
+      ansible.builtin.shell: |
+        set -eu
+        # -y: the keys come from Ansible (never from the mirror), so importing them is safe;
+        # without it dnf declines the import non-interactively and misses the signing key.
+        dnf -y -q --refresh makecache >/dev/null
+        /usr/local/sbin/cloud-ref-repo-freshness >/dev/null
+      changed_when: false

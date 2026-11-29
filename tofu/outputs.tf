@@ -51,6 +51,24 @@ locals {
         jump       = proxmox_virtual_environment_vm.edge_gw_a.name
         vm_id      = proxmox_virtual_environment_vm.ca_a.vm_id
       }
+      (proxmox_virtual_environment_vm.repo["sync"].name) = {
+        site       = "a"
+        role       = "repo_sync"
+        tenant     = null
+        data_class = null
+        address    = "10.90.101.13"
+        jump       = proxmox_virtual_environment_vm.edge_gw_a.name
+        vm_id      = proxmox_virtual_environment_vm.repo["sync"].vm_id
+      }
+      (proxmox_virtual_environment_vm.repo["serve"].name) = {
+        site       = "a"
+        role       = "repo_serve"
+        tenant     = null
+        data_class = null
+        address    = "10.90.101.11"
+        jump       = proxmox_virtual_environment_vm.edge_gw_a.name
+        vm_id      = proxmox_virtual_environment_vm.repo["serve"].vm_id
+      }
       (proxmox_virtual_environment_vm.ca_b.name) = {
         site       = "b"
         role       = "ca"

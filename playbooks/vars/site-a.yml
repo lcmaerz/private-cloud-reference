@@ -5,3 +5,15 @@ edge_vlans:
   - { id: 101, role: platform, name: platform }
   - { id: 110, role: tenant, name: tenant-a, tenant: a }
   - { id: 120, role: tenant, name: tenant-b, tenant: b }
+
+# Exceptions to "nothing is forwarded" (INV-05), each counted under its own name.
+# repo-sync-a is the platform's only way out: HTTPS to the upstream mirrors (repo-split).
+edge_wan_egress:
+  - { name: repo_sync_wan, vlan: 101, src: 10.90.101.13, proto: tcp, port: 443 }
+# Internal services across VLANs: tenants reach the package mirror and nothing else.
+edge_internal_flows:
+  - { name: vlan110_to_repo, from_vlan: 110, src: 10.90.110.0/24, to_vlan: 101, dst: 10.90.101.11, proto: tcp, port: 80 }
+  - { name: vlan120_to_repo, from_vlan: 120, src: 10.90.120.0/24, to_vlan: 101, dst: 10.90.101.11, proto: tcp, port: 80 }
+# Hosts that may resolve internet names through the gateway (all others: msp.internal only).
+edge_dns_recursive:
+  - { vlan: 101, address: 10.90.101.13 }

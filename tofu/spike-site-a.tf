@@ -11,6 +11,8 @@ locals {
   site_a_vmids = {
     edge_gw_a       = 8101
     ca_a            = 8112
+    repo_serve_a    = 8111
+    repo_sync_a     = 8113
     tenant_a_app_01 = 8121
     probe_a_110     = 8150
   }
@@ -253,6 +255,7 @@ module "tenant_a_app_01_firewall" {
     { type = "out", proto = "udp", dport = "53", dest = local.tenant_a.gateway, comment = "DNS on edge-gw-a" },
     { type = "out", proto = "tcp", dport = "53", dest = local.tenant_a.gateway, comment = "DNS on edge-gw-a" },
     { type = "out", proto = "udp", dport = "123", dest = local.tenant_a.gateway, comment = "NTP on edge-gw-a" },
+    { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (via edge-gw-a)" },
   ]
 }
 
