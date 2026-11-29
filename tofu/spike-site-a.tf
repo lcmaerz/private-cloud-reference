@@ -10,6 +10,7 @@ locals {
   site_a_vmid_range    = [8100, 8199]
   site_a_vmids = {
     edge_gw_a       = 8101
+    ca_a            = 8112
     tenant_a_app_01 = 8121
     probe_a_110     = 8150
   }

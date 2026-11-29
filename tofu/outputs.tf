@@ -42,6 +42,24 @@ locals {
         # Behind the Site B router: its public address, the same port forwarded.
         wg0_endpoint = "${var.site_b_public_ip}:${var.site_b_wg0_port}"
       }
+      (proxmox_virtual_environment_vm.ca_a.name) = {
+        site       = "a"
+        role       = "ca"
+        tenant     = null
+        data_class = null
+        address    = "10.90.101.12"
+        jump       = proxmox_virtual_environment_vm.edge_gw_a.name
+        vm_id      = proxmox_virtual_environment_vm.ca_a.vm_id
+      }
+      (proxmox_virtual_environment_vm.ca_b.name) = {
+        site       = "b"
+        role       = "ca"
+        tenant     = null
+        data_class = null
+        address    = "10.90.201.12"
+        jump       = proxmox_virtual_environment_vm.edge_gw_b.name
+        vm_id      = proxmox_virtual_environment_vm.ca_b.vm_id
+      }
       (proxmox_virtual_environment_vm.tenant_a_app_01.name) = {
         site       = "a"
         role       = "app"

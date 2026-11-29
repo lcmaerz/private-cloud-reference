@@ -1,0 +1,372 @@
+# pki.yml: per-site step-ca intermediates and platform host certificates (card pki-split,
+# S-02, RFC-001 section 6).
+#
+#   ansible-playbook playbooks/pki.yml
+#
+# Play 1 (role_ca): step-ca from the workstation-verified RPMs (no egress, INV-05); the
+#   intermediate's key and its password are generated on the CA VM, the CSR is signed by the
+#   offline root on the workstation (lab/workstation/pki-root.sh: 1 year, pathlen 0, name
+#   constraints DNS msp.internal + the site's IP ranges); x509 policy: only that site's
+#   hostnames (from the inventory) and IP ranges; leaves 7 days at most; one JWK provisioner
+#   whose key stays encrypted on the CA.
+# Play 2 (role_edge_gw, role_ca): root in the system trust store; a host certificate (key
+#   generated on the host, one-time 5-minute token minted on the site's own CA); hourly
+#   renewal timer, renewing at 2/3 of the lifetime against the site's CA (each site renews
+#   locally: S-02). Expired certificates are not renewable: reenroll card.
+- name: Site CAs
+  hosts: role_ca
+  become: true
+  gather_facts: false
+  vars:
+    pkgs: "{{ playbook_dir }}/../lab/workstation/pki/pkgs"
+    rpms:
+      - { dir: certificates, file: step-ca-0.30.2-1.x86_64.rpm }
+      - { dir: cli, file: step-cli-0.31.0-1.x86_64.rpm }
+    site: "{{ cloud_ref.site }}"
+    ca_ip: "{{ cloud_ref.address }}"
+    ca_name: "ca-{{ site }}.msp.internal"
+    root_crt_local: "{{ lookup('ansible.builtin.pipe', playbook_dir ~ '/../lab/workstation/pki-root.sh cert') }}"
+    # x509 policy: this site's hosts only (inventory), and its IP ranges (same as the
+    # intermediate's name constraints).
+    site_names: >-
+      {{ groups['site_' ~ site] | map('regex_replace', '$', '.msp.internal') | list }}
+    site_ips: "{{ {'a': ['10.90.96.0/19', '10.90.254.1/32'], 'b': ['10.90.192.0/19', '10.90.254.2/32', '10.90.252.0/24']}[site] }}"
+  tasks:
+    - name: Packages to the VM (verified on the workstation against Smallstep's signed checksums)
+      ansible.builtin.copy:
+        src: "{{ pkgs }}/{{ item.dir }}/{{ item.file }}"
+        dest: "/root/cloud-ref/pkgs/"
+        mode: "0600"
+      loop: "{{ rpms }}"
+
+    - name: Same hash on the VM as verified on the workstation
+      ansible.builtin.shell: |
+        [ "$(sha256sum /root/cloud-ref/pkgs/{{ item.file }} | cut -d' ' -f1)" = "{{ lookup('ansible.builtin.file', pkgs ~ '/' ~ item.dir ~ '/' ~ item.file ~ '.verified').split()[0] }}" ]
+      loop: "{{ rpms }}"
+      changed_when: false
+
+    - name: Install step-ca and step-cli (local RPMs; their signature chain is the checksums file)
+      ansible.builtin.dnf:
+        name: "{{ rpms | map(attribute='file') | map('regex_replace', '^', '/root/cloud-ref/pkgs/') | list }}"
+        disable_gpg_check: true
+        disablerepo: "*"   # local files only: no repository is reachable (INV-05)
+        state: present
+
+    - name: step user
+      ansible.builtin.user:
+        name: step
+        system: true
+        shell: /sbin/nologin
+        home: /etc/step-ca
+        create_home: false
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "/etc/step-ca/{{ item }}"
+        state: directory
+        owner: step
+        group: step
+        mode: "0700"
+      loop: ["", certs, secrets, config, db]
+
+    - name: Passwords, generated here (intermediate key, provisioner key)
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        for f in password provisioner-password; do
+          [ -s /etc/step-ca/secrets/$f ] || head -c 32 /dev/urandom | base64 > /etc/step-ca/secrets/$f
+        done
+        chown step:step /etc/step-ca/secrets/*
+        chmod 0400 /etc/step-ca/secrets/password /etc/step-ca/secrets/provisioner-password
+      args:
+        creates: /etc/step-ca/secrets/provisioner-password
+
+    - name: Root certificate (public)
+      ansible.builtin.copy:
+        src: "{{ root_crt_local }}"
+        dest: /etc/step-ca/certs/root_ca.crt
+        owner: step
+        group: step
+        mode: "0644"
+
+    - name: Intermediate key and CSR, generated on the CA
+      ansible.builtin.shell: |
+        set -eu
+        /usr/bin/step-cli certificate create "cloud-ref Intermediate CA {{ site | upper }}" \
+          /etc/step-ca/certs/intermediate.csr /etc/step-ca/secrets/intermediate_ca_key \
+          --csr --kty EC --curve P-256 --password-file /etc/step-ca/secrets/password --force >/dev/null
+        chown step:step /etc/step-ca/certs/intermediate.csr /etc/step-ca/secrets/intermediate_ca_key
+        chmod 0400 /etc/step-ca/secrets/intermediate_ca_key
+      args:
+        creates: /etc/step-ca/secrets/intermediate_ca_key
+
+    - name: Is the intermediate signed?
+      ansible.builtin.stat:
+        path: /etc/step-ca/certs/intermediate_ca.crt
+      register: inter
+
+    - name: Sign it with the offline root (workstation)
+      when: not inter.stat.exists
+      block:
+        - name: Fetch the CSR
+          ansible.builtin.fetch:
+            src: /etc/step-ca/certs/intermediate.csr
+            dest: "{{ playbook_dir }}/../lab/workstation/pki/csr/{{ inventory_hostname }}.csr"
+            flat: true
+        - name: Root signs (template sets subject, usages and constraints; only the CSR's key is used)
+          delegate_to: localhost
+          become: false
+          ansible.builtin.command: >
+            {{ playbook_dir }}/../lab/workstation/pki-root.sh sign site-{{ site }}
+            {{ playbook_dir }}/../lab/workstation/pki/csr/{{ inventory_hostname }}.csr
+            {{ playbook_dir }}/../lab/workstation/pki/csr/{{ inventory_hostname }}.crt
+          changed_when: true
+        - name: Intermediate certificate to the CA
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../lab/workstation/pki/csr/{{ inventory_hostname }}.crt"
+            dest: /etc/step-ca/certs/intermediate_ca.crt
+            owner: step
+            group: step
+            mode: "0644"
+
+    - name: Provisioner key (JWK, encrypted on the CA)
+      ansible.builtin.shell: |
+        set -eu
+        cd /etc/step-ca/secrets
+        /usr/bin/step-cli crypto jwk create prov.pub.json prov.key.json --kty EC --curve P-256 \
+          --password-file provisioner-password --force >/dev/null
+        chown step:step prov.pub.json prov.key.json; chmod 0400 prov.key.json
+      args:
+        creates: /etc/step-ca/secrets/prov.key.json
+
+    - name: Provisioner key material
+      ansible.builtin.shell: |
+        set -eu
+        echo "{\"pub\": $(cat /etc/step-ca/secrets/prov.pub.json), \"enc\": \"$(/usr/bin/step-cli crypto jose format < /etc/step-ca/secrets/prov.key.json)\"}"
+      register: prov
+      changed_when: false
+      no_log: true
+
+    - name: ca.json
+      ansible.builtin.copy:
+        dest: /etc/step-ca/config/ca.json
+        owner: step
+        group: step
+        mode: "0600"
+        content: "{{ ca_config | to_nice_json }}\n"
+      vars:
+        pj: "{{ prov.stdout | from_json }}"
+        ca_config:
+          root: /etc/step-ca/certs/root_ca.crt
+          crt: /etc/step-ca/certs/intermediate_ca.crt
+          key: /etc/step-ca/secrets/intermediate_ca_key
+          address: ":443"
+          dnsNames: ["{{ ca_name }}", "{{ ca_ip }}"]
+          db: { type: badgerv2, dataSource: /etc/step-ca/db }
+          logger: { format: text }
+          authority:
+            claims:
+              minTLSCertDuration: 5m
+              maxTLSCertDuration: 168h
+              defaultTLSCertDuration: 168h
+            policy:
+              x509:
+                allow:
+                  dns: "{{ site_names }}"
+                  ip: "{{ site_ips }}"
+            provisioners:
+              - type: JWK
+                name: cloud-ref-ansible
+                key: "{{ pj.pub }}"
+                encryptedKey: "{{ pj.enc }}"
+          tls:
+            minVersion: 1.2
+            maxVersion: 1.3
+      notify: Restart step-ca
+      no_log: true
+
+    - name: step-ca unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/step-ca.service
+        mode: "0644"
+        content: |
+          # Managed by pki.yml
+          [Unit]
+          Description=cloud-ref step-ca (intermediate {{ site | upper }})
+          After=network-online.target
+          Wants=network-online.target
+          StartLimitIntervalSec=0
+          [Service]
+          User=step
+          Group=step
+          ExecStart=/usr/bin/step-ca /etc/step-ca/config/ca.json --password-file /etc/step-ca/secrets/password
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          Restart=on-failure
+          RestartSec=5s
+          NoNewPrivileges=true
+          ProtectSystem=full
+          ProtectHome=true
+          ReadWritePaths=/etc/step-ca/db
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart step-ca
+
+    - name: step-ca running
+      ansible.builtin.systemd_service:
+        name: step-ca
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (health over TLS, chain to the root)
+      ansible.builtin.shell: |
+        set -eu
+        for i in $(seq 1 20); do
+          curl -s --cacert /etc/step-ca/certs/root_ca.crt https://{{ ca_ip }}/health | grep -q '"status":"ok"' && break
+          sleep 1
+        done
+        curl -s --cacert /etc/step-ca/certs/root_ca.crt https://{{ ca_ip }}/health | grep -q '"status":"ok"'
+        /usr/bin/step-cli certificate verify /etc/step-ca/certs/intermediate_ca.crt --roots /etc/step-ca/certs/root_ca.crt
+      changed_when: false
+
+  handlers:
+    - name: Restart step-ca
+      ansible.builtin.systemd_service:
+        name: step-ca
+        state: restarted
+        daemon_reload: true
+
+- name: Platform host certificates
+  hosts: role_edge_gw:role_ca
+  become: true
+  gather_facts: false
+  vars:
+    pkgs: "{{ playbook_dir }}/../lab/workstation/pki/pkgs"
+    cli_rpm: step-cli-0.31.0-1.x86_64.rpm
+    site: "{{ cloud_ref.site }}"
+    ca_host: "ca-{{ site }}"
+    ca_url: "https://{{ hostvars[ca_host].cloud_ref.address }}"
+    fqdn: "{{ inventory_hostname }}.msp.internal"
+    # SANs: name, the address Ansible uses, and for gateways their platform VLAN address.
+    sans: >-
+      {{ [fqdn, cloud_ref.address]
+         + ([('10.90.101.1' if site == 'a' else '10.90.201.1')] if cloud_ref.role == 'edge_gw' else []) }}
+    tls: /etc/cloud-ref/tls
+  tasks:
+    - name: step-cli package (verified on the workstation)
+      ansible.builtin.copy:
+        src: "{{ pkgs }}/cli/{{ cli_rpm }}"
+        dest: /root/cloud-ref/pkgs/
+        mode: "0600"
+    - name: Install step-cli
+      ansible.builtin.dnf:
+        name: "/root/cloud-ref/pkgs/{{ cli_rpm }}"
+        disable_gpg_check: true
+        disablerepo: "*"   # local files only: no repository is reachable (INV-05)
+        state: present
+
+    - name: Root in the system trust store
+      ansible.builtin.copy:
+        src: "{{ lookup('ansible.builtin.pipe', playbook_dir ~ '/../lab/workstation/pki-root.sh cert') }}"
+        dest: /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
+        mode: "0644"
+      register: anchor
+    - name: update-ca-trust
+      when: anchor.changed
+      ansible.builtin.command: update-ca-trust extract
+      changed_when: true
+
+    - name: TLS directory
+      ansible.builtin.file:
+        path: "{{ tls }}"
+        state: directory
+        mode: "0700"
+
+    - name: Does a valid host certificate exist?
+      ansible.builtin.shell: |
+        [ -s {{ tls }}/host.crt ] && /usr/bin/step-cli certificate verify {{ tls }}/host.crt \
+          --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt >/dev/null 2>&1 \
+          && ! /usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt >/dev/null 2>&1 \
+          && echo valid || echo missing
+      register: have
+      changed_when: false
+
+    - name: One-time token from the site's CA (5 minutes, for exactly these SANs)
+      when: have.stdout == 'missing'
+      delegate_to: "{{ ca_host }}"
+      ansible.builtin.shell: |
+        /usr/bin/step-cli ca token {{ fqdn }} {% for s in sans %}--san {{ s }} {% endfor %}\
+          --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \
+          --ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt --not-after 5m
+      register: token
+      changed_when: false
+      no_log: true
+
+    - name: Host key generated here, certificate from the site's CA
+      when: have.stdout == 'missing'
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        # The token arrives on stdin and sits in the argv of step for this one request only:
+        # it is single-use, valid 5 minutes and bound to exactly these SANs.
+        t=$(cat)
+        /usr/bin/step-cli ca certificate {{ fqdn }} {{ tls }}/host.crt {{ tls }}/host.key \
+          --token "$t" \
+          --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt --force >/dev/null
+        t=
+      args:
+        stdin: "{{ token.stdout }}"
+      no_log: true
+      changed_when: true
+
+    - name: Renewal (hourly check, renews at 2/3 of the lifetime against the site's CA)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/cloud-ref-cert-renew.{{ item.unit }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - unit: service
+          content: |
+            # Managed by pki.yml
+            [Unit]
+            Description=cloud-ref: renew the host certificate at 2/3 of its lifetime (site CA {{ ca_url }})
+            [Service]
+            Type=oneshot
+            ExecCondition=/bin/sh -c '/usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt'
+            ExecStart=/usr/bin/step-cli ca renew --force --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt {{ tls }}/host.crt {{ tls }}/host.key
+        - unit: timer
+          content: |
+            # Managed by pki.yml
+            [Unit]
+            Description=cloud-ref: hourly host certificate renewal check
+            [Timer]
+            OnBootSec=5min
+            OnUnitActiveSec=1h
+            RandomizedDelaySec=10min
+            Persistent=true
+            [Install]
+            WantedBy=timers.target
+      register: renew_units
+
+    - name: Renewal timer enabled
+      ansible.builtin.systemd_service:
+        name: cloud-ref-cert-renew.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ renew_units.changed }}"
+
+    - name: Actual state (chains to the root, issued by this site's intermediate, at most 7 days)
+      ansible.builtin.shell: |
+        set -eu
+        /usr/bin/step-cli certificate verify {{ tls }}/host.crt --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
+        /usr/bin/step-cli certificate inspect {{ tls }}/host.crt --format json | python3 -c '
+        import json, sys
+        c = json.load(sys.stdin)
+        assert c["issuer_dn"] == "CN=cloud-ref Intermediate CA {{ site | upper }}", c["issuer_dn"]
+        # 7 days plus one minute of backdating by the CA.
+        assert c["validity"]["length"] <= 7 * 86400 + 120, c["validity"]
+        '
+      changed_when: false

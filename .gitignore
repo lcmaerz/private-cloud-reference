@@ -10,3 +10,6 @@ lab/workstation/*.conf
 evidence/
 __pycache__/
 lab/workstation/keys/
+
+# PKI working files (root cert copy, pushed packages): local only
+lab/workstation/pki/
