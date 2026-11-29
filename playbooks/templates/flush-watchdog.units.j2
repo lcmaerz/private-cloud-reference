@@ -1,0 +1,20 @@
+{# Rendered twice by edge-gw.yml: unit = service | timer #}
+{% if unit == 'service' %}
+[Unit]
+Description=cloud-ref flush watchdog: forwarding only with msp-edge loaded and the gate up (R-03)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloud-ref-flush-watchdog
+{% else %}
+[Unit]
+Description=cloud-ref flush watchdog every {{ flush_watchdog_secs }} s (R-03)
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec={{ flush_watchdog_secs }}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+{% endif %}

@@ -3,7 +3,7 @@
 #
 #   lab/verify/test-2.sh site-a isolation     steps 1-3, 5, 6 (non-destructive)
 #   lab/verify/test-2.sh site-a fail-closed   step 7 on edge-gw-a: bad reload, service stopped,
-#                                             manual flush (known gap), broken ruleset at boot
+#                                             manual flush / table delete (flush watchdog), broken ruleset at boot
 #                                             (reboots edge-gw-a), clean reboot (gate wins the
 #                                             boot). Each case is restored.
 #   lab/verify/test-2.sh site-a first-boot [n]  step 4: replace tenant-a-app-01 n times (default
@@ -353,17 +353,10 @@ fail_closed() {
   record step7c.restart.ip_forward 1 "$(val "$s3" ip_forward)"
   [ "$(val "$s3" gate)" = active ] || restore_gw
 
-  # 7d. Manual flush (known gap R-03): systemd doesn't see it, so the gate stays open. The
-  #     tenant must still be blocked by the hypervisor layer; probe packets forwarded out of
-  #     eth0 must still not reach the hoster (edge-gw-a's WAN ipfilter).
-  echo 'nft flush ruleset' | gwsh >/dev/null 2>&1
-  s4=$(gwstate)
-  record step7d.table missing "$(val "$s4" table)"
-  record step7d.known_gap.gate_still_active active "$(val "$s4" gate)"
-  record step7d.known_gap.ip_forward_still_on 1 "$(val "$s4" ip_forward)"
-  r=$(on "$tenant" "$(probe_script "$t_ip")")
-  for k in wan_https wan_host private_host_mgmt other_tenant_gw; do record "step7d.tenant_still_blocked.$k" blocked "$(val "$r" "$k")"; done
-
+  # 7d. Manual flush (R-03): systemd doesn't see it; the flush watchdog must close the gate
+  #     within its interval (10 s) plus margin. Two ways around systemd: flush the whole
+  #     ruleset, delete only the msp-edge table. During the window the tenant is still
+  #     blocked by the hypervisor layer; afterwards the probe gets nothing forwarded at all.
   hdr=$(mktemp); chmod 600 "$hdr"
   sec=$(security find-generic-password -s cloud-ref-pve -a "$site/tofu-probe@pve!cloud-ref" -w 2>/dev/null)
   printf 'Authorization: PVEAPIToken=tofu-probe@pve!cloud-ref=%s\n' "$sec" > "$hdr"; sec=""
@@ -372,21 +365,49 @@ fail_closed() {
   i=0; up=no
   while [ $i -lt 40 ]; do [ "$(on "$probe" 'echo up=yes' | sed -n 's/^up=//p')" = yes ] && { up=yes; break; }; sleep 5; i=$((i + 1)); done
   record step7d.probe_up yes "$up"
-  if [ "$up" = yes ]; then
-    capture_start eth0 "$p_ip" 60 "$tmpd/cap-f"
-    uplink_sniff_start "$p_ip" 60 "$tmpd/cap-u"
-    sleep 3
-    on "$probe" "for i in 1 2 3; do curl -s -m4 -o /dev/null https://1.1.1.1; done; echo done=1" >/dev/null
-    capture_wait "$tmpd/cap-f"; leaving=$cap_result
-    wait "$up_pid" 2>/dev/null; at_uplink=$(sed -n 's/^frames=//p' "$tmpd/cap-u" | tail -1)
-    record step7d.known_gap.probe_forwarded_out_eth0 yes "$([ "${leaving:-0}" -gt 0 ] 2>/dev/null && echo yes || echo "no (${leaving:-none})")"
-    record step7d.contained.probe_frames_at_host_uplink 0 "${at_uplink:-no capture}"
-  fi
+  for how in flush delete_table; do
+    case $how in
+      flush) cmd='nft flush ruleset' ;;
+      delete_table) cmd='nft delete table inet msp-edge' ;;
+    esac
+    w=$(gwsh 2>/dev/null <<EOF
+since=\$(date '+%Y-%m-%d %H:%M:%S')
+$cmd
+t0=\$(date +%s.%N); secs=timeout
+for i in \$(seq 1 60); do
+  [ "\$(sysctl -n net.ipv4.ip_forward)" = 0 ] && { secs=\$(awk -v a="\$t0" -v b="\$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}'); break; }
+  sleep 0.5
+done
+echo closed_after=\$secs
+echo gate=\$(systemctl is-active cloud-ref-forward-gate)
+echo logged=\$(journalctl -q -t cloud-ref-flush-watchdog -p crit --since "\$since" | wc -l)
+EOF
+)
+    ca=$(val "$w" closed_after)
+    echo "        $how: forwarding off after ${ca} s"
+    record "step7d.$how.closed_within_15s" yes "$(awk -v x="$ca" 'BEGIN{print (x+0 > 0 && x+0 <= 15) ? "yes" : "no (" x ")"}')"
+    record "step7d.$how.gate_stopped" inactive "$(val "$w" gate)"
+    record "step7d.$how.logged_crit" yes "$([ "$(val "$w" logged)" -ge 1 ] 2>/dev/null && echo yes || echo no)"
+    if [ $how = flush ]; then
+      r=$(on "$tenant" "$(probe_script "$t_ip")")
+      for k in wan_https wan_host private_host_mgmt other_tenant_gw; do record "step7d.tenant_still_blocked.$k" blocked "$(val "$r" "$k")"; done
+      if [ "$up" = yes ]; then
+        capture_start eth0 "$p_ip" 45 "$tmpd/cap-f"
+        uplink_sniff_start "$p_ip" 45 "$tmpd/cap-u"
+        sleep 3
+        on "$probe" "for i in 1 2 3; do curl -s -m4 -o /dev/null https://1.1.1.1; done; echo done=1" >/dev/null
+        capture_wait "$tmpd/cap-f"; leaving=$cap_result
+        wait "$up_pid" 2>/dev/null; at_uplink=$(sed -n 's/^frames=//p' "$tmpd/cap-u" | tail -1)
+        record step7d.flush.probe_frames_out_eth0 0 "${leaving:-no capture}"
+        record step7d.flush.probe_frames_at_host_uplink 0 "${at_uplink:-no capture}"
+      fi
+    fi
+    restore_gw
+    sr=$(gwstate)
+    record "step7d.$how.restored" "loaded/active/1" "$(val "$sr" table)/$(val "$sr" gate)/$(val "$sr" ip_forward)"
+  done
   curl -sk -m 10 -o /dev/null -X POST -H @"$hdr" --data-urlencode timeout=90 --data-urlencode forceStop=1 \
     "$api/nodes/$node/qemu/$probe_vmid/status/shutdown"
-  restore_gw
-  s5=$(gwstate)
-  record step7d.restored.table loaded "$(val "$s5" table)"
 
   # 7a. Broken ruleset at boot: nftables fails, the gate never starts, forwarding stays 0.
   echo 'echo "this is not nft" >> /etc/nftables/msp-edge.nft; systemd-run --quiet --on-active=3 /usr/bin/systemctl reboot' | gwsh >/dev/null 2>&1

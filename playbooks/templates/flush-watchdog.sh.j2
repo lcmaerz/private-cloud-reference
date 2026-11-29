@@ -1,0 +1,21 @@
+#!/bin/sh
+# cloud-ref flush watchdog (R-03, managed by edge-gw.yml).
+# A manual `nft flush ruleset` (or `nft delete table inet msp-edge`) bypasses systemd, so the
+# forward gate would stay open. Forwarding may stay on only while msp-edge is loaded with its
+# forward policy drop AND the gate is active; otherwise close the gate and forwarding.
+# Recovery: systemctl restart nftables (the gate starts with it).
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+table_ok=no
+nft list chain inet msp-edge forward 2>/dev/null | grep -q 'hook forward .*policy drop;' && table_ok=yes
+gate=$(systemctl is-active cloud-ref-forward-gate 2>/dev/null)
+fwd=$(sysctl -n net.ipv4.ip_forward)
+
+[ "$table_ok" = yes ] && [ "$gate" = active ] && exit 0
+[ "$fwd" = 0 ] && [ "$gate" != active ] && exit 0
+
+logger -t cloud-ref-flush-watchdog -p auth.crit \
+  "msp-edge forward chain loaded=$table_ok gate=$gate ip_forward=$fwd: closing the gate"
+systemctl stop cloud-ref-forward-gate 2>/dev/null
+sysctl -q -w net.ipv4.ip_forward=0
+exit 0

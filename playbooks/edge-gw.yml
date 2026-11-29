@@ -6,6 +6,8 @@
 #   - atomic ruleset /etc/nftables/msp-edge.nft (flush ruleset in-file), loaded with a rollback
 #     timer that flushes it unless a fresh SSH connection still gets in
 #   - forward gate unit: forwarding only while msp-edge is loaded (BindsTo + ExecStop)
+#   - flush watchdog timer: closes the gate within flush_watchdog_secs when msp-edge vanishes
+#     outside systemd (manual nft flush, R-03)
 #   - unbound: non-recursive per-VLAN views of *.msp.internal; chrony serves the VLANs
 - name: Edge gateway
   hosts: role_edge_gw
@@ -19,6 +21,7 @@
     wg0_port: 51820
     operator_wg0_ip: 10.90.254.10
     nft_rollback_secs: 180
+    flush_watchdog_secs: 10
     # *.msp.internal records per VLAN, from the inventory (topology_contract).
     vlan_hosts: >-
       {%- set out = {} -%}
@@ -186,6 +189,30 @@
         state: "{{ (gate_unit.changed or fwd_now.stdout != '1') | ternary('restarted', 'started') }}"
         daemon_reload: "{{ gate_unit.changed }}"
 
+    # --- flush watchdog (R-03): closes the gate when msp-edge goes missing outside systemd ---
+    - name: Flush watchdog script
+      ansible.builtin.template:
+        src: templates/flush-watchdog.sh.j2
+        dest: /usr/local/sbin/cloud-ref-flush-watchdog
+        mode: "0755"
+
+    - name: Flush watchdog units
+      ansible.builtin.template:
+        src: templates/flush-watchdog.units.j2
+        dest: "/etc/systemd/system/cloud-ref-flush-watchdog.{{ unit }}"
+        mode: "0644"
+      loop: [service, timer]
+      loop_control:
+        loop_var: unit
+      register: wd_units
+
+    - name: Flush watchdog timer enabled and running
+      ansible.builtin.systemd_service:
+        name: cloud-ref-flush-watchdog.timer
+        enabled: true
+        state: "{{ wd_units.changed | ternary('restarted', 'started') }}"
+        daemon_reload: "{{ wd_units.changed }}"
+
     - name: Prove a fresh SSH connection still gets in
       ansible.builtin.meta: reset_connection
 
@@ -204,6 +231,7 @@
         set -eu
         nft list table inet msp-edge >/dev/null
         [ "$(systemctl is-active cloud-ref-forward-gate)" = active ]
+        [ "$(systemctl is-active cloud-ref-flush-watchdog.timer)" = active ]
         [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]
         [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = 1 ]
         [ "$(sysctl -n net.ipv6.conf.all.forwarding)" = 0 ]
