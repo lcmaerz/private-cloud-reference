@@ -15,6 +15,8 @@
 #   bootstrap-pve-host.sh rotate-tokens     Regenerate kit token secrets in place (token-rotation)
 #   bootstrap-pve-host.sh host-plane        Site B host plane: vmbr91, cache, msp_oob, pbs-b, audit-sink-b (E-01)
 #   bootstrap-pve-host.sh audit-upload      Host journals to audit-sink-b (both sites)
+#   bootstrap-pve-host.sh pbs-tenants       pbs-b tenant namespaces, tokens, retention (Site B)
+#   bootstrap-pve-host.sh pbs-storage       per-tenant PBS storages + jobs (secrets on stdin)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -80,6 +82,8 @@ usage: bootstrap-pve-host.sh <stage>
   startup            Startup order/up/down of kit VMs from their tier-<name> tags
   host-plane         Site B only: vmbr91, apt-cacher-ng, chrony, msp_oob, pbs-b, audit-sink-b (needs VM_STORAGE)
   audit-upload       Host journals -> audit-sink-b (systemd-journal-upload), both sites
+  pbs-tenants        Site B only: pbs-b namespaces, per-host users, per-tenant tokens, retention jobs
+  pbs-storage        Per-tenant PBS storages + daily jobs; token secrets on stdin (pbs-keys.sh)
   rotate-tokens      New secret + expiry for kit tokens expiring within ROTATE_WITHIN_DAYS (14), ROTATE_FORCE=1: all
   status             Show what the stages have set up
 EOF
@@ -1077,6 +1081,153 @@ Next:
 NEXT
 }
 
+# --- pbs-tenants / pbs-storage: per-tenant backups to pbs-b (card pbs-keys, S-01) -----------
+# PBS side (pbs-tenants, on pve-site-b, applied to pbs-b over the host-plane admin key):
+#   namespaces per tenant in datastore cloud-ref; one PBS user per PVE host (no password) and
+#   one token per tenant, DatastoreBackup on that tenant's namespace only: a host can back up
+#   and restore its tenants' VMs but cannot prune, delete or read another namespace (a
+#   compromised host cannot wipe the backups). Retention runs server-side: prune per namespace
+#   (keep-daily 7, weekly 4, monthly 3), GC daily, verify weekly. Token secrets go only to
+#   /root/cloud-ref/pbs/<site>-<tenant>.secret (0600) on pve-site-b for pbs-keys.sh.
+# PVE side (pbs-storage, on each host, secrets on stdin): one storage pbs-<tenant> per tenant,
+#   pbs-b's certificate fingerprint pinned, client-side encryption key generated on the host
+#   (/etc/pve/priv/storage/pbs-<tenant>.enc; pbs-keys.sh escrows it in the Keychain), and a
+#   daily backup job for the tenant's VMs on this site (by tenant tag, RPO 24 h).
+PBS_STORE="cloud-ref"
+PBS_HOST="10.90.252.20"
+PBS_SECRET_DIR="/root/cloud-ref/pbs"
+PBS_BACKUP_TIME="${PBS_BACKUP_TIME:-02:30}"
+PBS_FINGERPRINT="${PBS_FINGERPRINT:-}"
+
+pbs_tenants() { # site -> tenant ids with a storage on that site's host
+  case "$1" in
+    site-a) printf '%s\n' tenant-a tenant-b ;;
+    site-b) printf '%s\n' tenant-a ;;   # tenant A DR (V-08)
+  esac
+}
+
+pbs_tenants_cfg() { # -> script for pbs-b
+  cat <<CFG
+set -eu
+st=$PBS_STORE
+have_ns() { proxmox-backup-debug api get /admin/datastore/\$st/namespace --output-format json | python3 -c 'import json,sys; sys.exit(0 if any(n.get("ns") == sys.argv[1] for n in json.load(sys.stdin)) else 1)' "\$1"; }
+for t in tenant-a tenant-b; do
+  have_ns "\$t" || { proxmox-backup-debug api create /admin/datastore/\$st/namespace --name "\$t" >/dev/null; echo "made ns \$t"; }
+done
+for pair in site-a:tenant-a site-a:tenant-b site-b:tenant-a; do
+  site=\${pair%:*}; t=\${pair#*:}; u="cloudref-\$site@pbs"
+  # Users and tokens through the API: proxmox-backup-manager's text output panics on
+  # generate-token and the subcommand takes no --output-format (PBS 4.2, F-36).
+  proxmox-backup-manager user list --output-format json | grep -q "\"userid\":\"\$u\"" \
+    || { proxmox-backup-debug api create /access/users --userid "\$u" --comment "cloud-ref backups from pve-\$site, tokens only" >/dev/null; echo "made user \$u"; }
+  # Tokens can never exceed their user, so the user gets the same role on each of its namespaces.
+  proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreBackup --auth-id "\$u" >/dev/null
+  if ! proxmox-backup-manager user list-tokens "\$u" --output-format json | grep -q "\"tokenid\":\"\$u!\$t\""; then
+    v=\$(proxmox-backup-debug api create "/access/users/\$u/token/\$t" --comment "cloud-ref \$t" --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+    echo "secret \$site \$t \$v"; v=
+  fi
+  proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreBackup --auth-id "\$u!\$t" >/dev/null
+done
+for t in tenant-a tenant-b; do
+  id="cloud-ref-\$t"
+  if proxmox-backup-manager prune-job list --output-format json | grep -q "\"id\":\"\$id\""; then
+    proxmox-backup-manager prune-job update "\$id" --schedule daily --keep-daily 7 --keep-weekly 4 --keep-monthly 3 >/dev/null
+  else
+    proxmox-backup-manager prune-job create "\$id" --store \$st --ns "\$t" --schedule daily --keep-daily 7 --keep-weekly 4 --keep-monthly 3 --comment "cloud-ref: \$t retention" >/dev/null
+    echo "made prune-job \$id"
+  fi
+done
+proxmox-backup-manager datastore update \$st --gc-schedule daily >/dev/null
+proxmox-backup-manager verify-job list --output-format json | grep -q '"id":"cloud-ref-weekly"' \
+  || { proxmox-backup-manager verify-job create cloud-ref-weekly --store \$st --schedule weekly --ignore-verified true --outdated-after 30 --comment "cloud-ref: weekly chunk verification" >/dev/null; echo "made verify-job cloud-ref-weekly"; }
+echo "fingerprint=\$(proxmox-backup-manager cert info | sed -n 's/^Fingerprint (sha256): //p')"
+CFG
+}
+
+stage_pbs_tenants() {
+  require_root
+  require_pve
+  [[ "$(site_name)" == site-b ]] || die "pbs-b lives on Site B: run pbs-tenants there"
+  [[ -s "$HP_KEY" ]] || die "no host-plane admin key: run the host-plane stage first"
+  local r line site t v fp
+  install -d -m 700 "$PBS_SECRET_DIR"
+  r=$(pbs_tenants_cfg | hp_ssh "$PBS_HOST") || die "pbs-b: tenant config failed"
+  while read -r line; do
+    case "$line" in
+      secret\ *)
+        read -r _ site t v <<<"$line"
+        ( umask 077; printf '%s\n' "$v" > "$PBS_SECRET_DIR/$site-$t.secret" ); v=""
+        log OK "token cloudref-$site@pbs!$t created; secret waiting for pbs-keys.sh $site" ;;
+      made\ *) log OK "pbs-b: ${line#made }" ;;
+    esac
+  done <<<"$r"
+  r=$(printf '%s\n' "$r" | grep -v '^secret ')
+  fp=$(printf '%s\n' "$r" | sed -n 's/^fingerprint=//p')
+  [[ "$fp" =~ ^([0-9a-f]{2}:){31}[0-9a-f]{2}$ ]] || die "pbs-b: no certificate fingerprint"
+  cat <<NEXT
+[OK] pbs-tenants done: datastore $PBS_STORE, namespaces tenant-a tenant-b, tokens with DatastoreBackup on
+     their own namespace, prune daily (7/4/3), GC daily, verify weekly. pbs-b fingerprint: $fp
+Next: lab/workstation/pbs-keys.sh site-a ; lab/workstation/pbs-keys.sh site-b
+NEXT
+}
+
+stage_pbs_storage() { # stdin: "<tenant> <token secret>" lines (from pbs-keys.sh); env PBS_FINGERPRINT
+  require_root
+  require_pve
+  local site t id u secret vmids want line n=0
+  site=$(site_name)
+  [[ "$PBS_FINGERPRINT" =~ ^([0-9a-f]{2}:){31}[0-9a-f]{2}$ ]] || die "PBS_FINGERPRINT (pbs-b's sha256 fingerprint) is required"
+  declare -A secrets=()
+  while read -r t secret; do
+    [[ -n "${t:-}" ]] || continue
+    secrets[$t]=$secret
+  done
+  while read -r t; do
+    id="pbs-$t"; u="cloudref-$site@pbs!$t"
+    # The token secret never goes on a command line: the storage is added disabled without a
+    # password (add would otherwise want --password, and deletes any .pw file it finds), the
+    # secret is written to its .pw file, then the storage is enabled (set leaves the .pw alone).
+    # storage.cfg may not exist at all (a host on PVE's default storages): ask PVE instead.
+    # /etc/pve/priv/storage must exist before the add, or the generated key can't be stored.
+    install -d -m 700 /etc/pve/priv/storage
+    if ! pvesh get "/storage/$id" >/dev/null 2>&1; then
+      [[ -n "${secrets[$t]:-}" ]] || die "$id: no token secret on stdin (run lab/workstation/pbs-keys.sh $site)"
+      pvesm add pbs "$id" --server "$PBS_HOST" --datastore "$PBS_STORE" --namespace "$t" \
+        --username "$u" --fingerprint "$PBS_FINGERPRINT" --encryption-key autogen \
+        --content backup --prune-backups keep-all=1 --disable 1 >/dev/null
+      log OK "storage $id: pbs-b $PBS_STORE/$t as $u, fingerprint pinned, client-side key generated"
+    else
+      pvesm set "$id" --fingerprint "$PBS_FINGERPRINT" >/dev/null
+    fi
+    if [[ -n "${secrets[$t]:-}" ]]; then
+      install -d -m 700 /etc/pve/priv/storage
+      ( umask 077; printf '%s\n' "${secrets[$t]}" > "/etc/pve/priv/storage/$id.pw" )
+      secrets[$t]=""
+    fi
+    [[ -s "/etc/pve/priv/storage/$id.pw" ]] || die "$id: no token secret (run lab/workstation/pbs-keys.sh $site)"
+    pvesm set "$id" --disable 0 >/dev/null
+    [[ -s "/etc/pve/priv/storage/$id.enc" ]] || die "$id: no client-side encryption key"
+    pvesm status --storage "$id" 2>/dev/null | awk 'NR > 1 {print $3}' | grep -qx active || die "$id: storage not active (token, fingerprint or E-01 path)"
+    # Daily job for this tenant's VMs on this site (by tenant tag; re-run after adding VMs).
+    vmids=$(pvesh get /cluster/resources --type vm --output-format json | python3 -c '
+import json, sys
+t = sys.argv[1]
+print(",".join(sorted(str(r["vmid"]) for r in json.load(sys.stdin)
+      if t in (r.get("tags") or "").split(";") and "cloud-ref" in (r.get("tags") or "").split(";") and not r.get("template"))))' "$t")
+    if [[ -n "$vmids" ]]; then
+      if pvesh get "/cluster/backup/cloud-ref-$t" >/dev/null 2>&1; then
+        pvesh set "/cluster/backup/cloud-ref-$t" --vmid "$vmids" --storage "$id" --schedule "$PBS_BACKUP_TIME" --mode snapshot --enabled 1 >/dev/null
+      else
+        pvesh create /cluster/backup --id "cloud-ref-$t" --vmid "$vmids" --storage "$id" --schedule "$PBS_BACKUP_TIME" \
+          --mode snapshot --enabled 1 --comment "cloud-ref: $t daily to pbs-b (RPO 24 h)" >/dev/null
+        log OK "backup job cloud-ref-$t: VMs $vmids daily at $PBS_BACKUP_TIME to $id"
+      fi
+    fi
+    n=$((n + 1))
+  done < <(pbs_tenants "$site")
+  log OK "pbs-storage done on $(hostname -s) ($site): $n tenant storage(s)"
+}
+
 # --- audit-upload: host journals -> audit-sink-b (both sites) --------------------------
 # systemd-journal-upload over plain HTTP: Site A reaches audit-sink-b through the E-01
 # wg-oob peer and msp_oob, Site B over vmbr91. WireGuard authenticates the path from Site A.
@@ -1613,6 +1764,8 @@ case "${1:-}" in
   rotate-tokens) stage_rotate_tokens ;;
   host-plane) stage_host_plane ;;
   audit-upload) stage_audit_upload ;;
+  pbs-tenants) stage_pbs_tenants ;;
+  pbs-storage) stage_pbs_storage ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

@@ -4,9 +4,12 @@
 #   tofu/run.sh init-passphrase     generate the state passphrase into the Keychain (once)
 #   tofu/run.sh init                tofu init
 #   tofu/run.sh plan -out=spike.tfplan
-#   tofu/run.sh up [apply flags]    two-phase, fail-closed first boot (E-02): apply with
+#   tofu/run.sh up [plan flags]     two-phase, fail-closed first boot (E-02): the resources the
+#                                   final plan would create (or replace) are applied first with
 #                                   power_on=false (VMs stopped, firewalls created), then
-#                                   apply with power_on=true
+#                                   everything with power_on=true. Running VMs are not touched
+#                                   by phase 1. Phase 2 asks for approval as usual.
+#                                   --dry-run: show what each phase would do, apply nothing.
 #   tofu/run.sh <any tofu command>
 #
 # From .env:      SITE_A_NODE, SITE_A_VM_STORAGE, SITE_A_EDGE_WAN_ADDR, SITE_A_EDGE_WAN_GW,
@@ -115,10 +118,47 @@ export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_platform
 
 if [ "${1:-}" = "up" ]; then
   shift
-  echo "==> phase 1: VMs stopped, hypervisor firewalls applied (power_on=false)"
-  tofu -chdir="$here" apply -var power_on=false "$@"
+  # Flags go to all three steps; -auto-approve only to the two applies (plan rejects it).
+  approve=""; dry=0; flags=()
+  for f in "$@"; do
+    case "$f" in
+      -auto-approve) approve="-auto-approve" ;;
+      --dry-run) dry=1 ;;
+      *) flags+=("$f") ;;
+    esac
+  done
+  # Phase 1 covers only what the final plan creates or replaces: those VMs come up stopped
+  # with their hypervisor firewalls in place (E-02). A plain power_on=false apply would also
+  # stop every VM that is already running.
+  plan="$here/.up.tfplan"
+  trap 'rm -f "$plan"' EXIT
+  tofu -chdir="$here" plan -input=false -var power_on=true -out="$plan" ${flags[@]+"${flags[@]}"} >/dev/null
+  targets=$(tofu -chdir="$here" show -json "$plan" | python3 -I -c '
+import json, sys
+p = json.load(sys.stdin)
+for rc in p.get("resource_changes", []):
+    if "create" in rc["change"]["actions"]:
+        print(rc["address"])')
+  rm -f "$plan"
+  if [ "$dry" = 1 ]; then
+    if [ -n "$targets" ]; then
+      echo "phase 1 would create, VMs stopped (power_on=false):"; printf '  %s\n' $targets
+    else
+      echo "phase 1 would be skipped: nothing new to create"
+    fi
+    echo "phase 2 would apply everything with power_on=true"
+    exit 0
+  fi
+  if [ -n "$targets" ]; then
+    echo "==> phase 1: new resources only, VMs stopped, firewalls applied (power_on=false):"
+    t_args=()
+    for t in $targets; do echo "      $t"; t_args+=("-target=$t"); done
+    tofu -chdir="$here" apply -input=false $approve -var power_on=false ${flags[@]+"${flags[@]}"} "${t_args[@]}"
+  else
+    echo "==> phase 1: nothing new to create; skipped"
+  fi
   echo "==> phase 2: start VMs (power_on=true)"
-  exec tofu -chdir="$here" apply -var power_on=true "$@"
+  exec tofu -chdir="$here" apply -input=false $approve -var power_on=true ${flags[@]+"${flags[@]}"}
 fi
 
 exec tofu -chdir="$here" "$@"
