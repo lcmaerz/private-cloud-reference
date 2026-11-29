@@ -55,13 +55,19 @@ for site in $sites; do
     exit 1
   fi
   echo "$site: $pub"
+  # Site B also routes pbs-b (PBS UI, E-01: operator -> pbs-b:8007 only) once the host
+  # plane exists; msp_oob on the host drops everything else.
+  allowed="$ip/32"
+  if [ "$site" = site-b ] && ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" 'ip link show vmbr91' >/dev/null 2>&1; then
+    allowed="$ip/32, 10.90.252.20/32"
+  fi
 
   peers="$peers
 [Peer]
 # $name
 PublicKey = $pub
 Endpoint = $endpoint
-AllowedIPs = $ip/32
+AllowedIPs = $allowed
 PersistentKeepalive = 25
 "
 done

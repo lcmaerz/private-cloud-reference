@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -46,7 +46,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens) ;;
+  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
@@ -55,7 +55,7 @@ if [ -z "$target" ]; then
 fi
 
 vars="WG_OOB_ADDR=$oob_ip/24 WG_OOB_PORT=$port"
-for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP VM_STORAGE PROBE_VMID TOKEN_DAYS TEMPLATE_VMID TEMPLATE_IMAGE ROTATE_WITHIN_DAYS ROTATE_FORCE; do
+for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP VM_STORAGE PROBE_VMID TOKEN_DAYS TEMPLATE_VMID TEMPLATE_IMAGE ROTATE_WITHIN_DAYS ROTATE_FORCE HP_DATASTORE_GB; do
   eval "val=\${$v:-}"
   [ -n "$val" ] && vars="$vars $v=$(printf '%q' "$val")"
 done
@@ -65,6 +65,20 @@ if [ "$stage" = "wg-oob" ]; then
     exit 1
   fi
   vars="$vars OPERATOR_WG_PUBKEY=$(printf '%q' "$OPERATOR_WG_PUBKEY")"
+  # E-01: the other host as a peer, for the Site B host plane only. Site A reaches pbs-b
+  # and audit-sink-b through it; Site B sees only pve-site-a. Skipped while the other host
+  # has no wg-oob yet.
+  case "$site" in
+    site-a) o_target=${SITE_B_SSH:-}; o_ep=${SITE_B_WG_ENDPOINT:-}; o_allowed="10.90.252.20/32,10.90.252.21/32" ;;
+    *) o_target=${SITE_A_SSH:-}; o_ep=${SITE_A_WG_ENDPOINT:-}; o_allowed="10.90.253.1/32" ;;
+  esac
+  o_sudo="sudo -n "; [ "${o_target%@*}" = root ] && o_sudo=""
+  o_pub=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$o_target" "${o_sudo}wg show wg-oob public-key" 2>/dev/null || true)
+  if [ -n "$o_pub" ] && [ -n "$o_ep" ]; then
+    vars="$vars SITE_PEER_PUBKEY=$(printf '%q' "$o_pub") SITE_PEER_ENDPOINT=$(printf '%q' "$o_ep") SITE_PEER_ALLOWED=$o_allowed"
+  else
+    echo "note: no wg-oob key from the other host; the E-01 host peer is left out" >&2
+  fi
 fi
 
 echo "==> $site ($target): $stage"

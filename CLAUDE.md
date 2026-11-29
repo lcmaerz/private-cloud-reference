@@ -229,8 +229,10 @@ table inet msp_oob {
 # /etc/systemd/system/msp-oob.service (pve-site-b)
 [Unit]
 Description=Host-plane forward rules (msp_oob)
-After=network-online.target proxmox-firewall.service
+# As built: also restarted with wg-oob, which comes back with forwarding=0 (RFC F-28)
+After=network-online.target proxmox-firewall.service wg-quick@wg-oob.service
 Wants=network-online.target
+PartOf=wg-quick@wg-oob.service
 
 [Service]
 Type=oneshot
@@ -241,7 +243,7 @@ ExecReload=/usr/sbin/nft -f /etc/msp/msp_oob.nft
 ExecStop=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=0 net.ipv4.conf.vmbr91.forwarding=0
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target wg-quick@wg-oob.service
 ```
 `vmbr0` must never forward (Linux checks forwarding on the *incoming* interface). That's why
 host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:3142`**
@@ -265,8 +267,8 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 | edge-gw-b | B | vmbr0 + vmbr90 trunk | as edge-gw-a |
 | obs-core-b | B | 201 only | Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
 | ca-b | B | 201 | step-ca intermediate B |
-| pbs-b | B | vmbr91 only | PBS (Debian appliance; sole exception to AlmaLinux) |
-| audit-sink-b | B | vmbr91 only | `systemd-journal-remote` for host audit logs |
+| pbs-b | B | vmbr91 only | PBS on Debian 13 (8220, `.20`), datastore `cloud-ref` (200 GiB disk) |
+| audit-sink-b | B | vmbr91 only | Debian 13 (8221, `.21`), `systemd-journal-remote`: off-host copy of host journals |
 
 VMID ranges: Site A 8100–8199, Site B 8200–8299 (validated in Tofu). Final VMIDs are set in
 `variables.tf`. Startup order (2026-11-29, RFC section 6): kit VMs `on_boot` (never the probe),
@@ -327,8 +329,11 @@ from upstream (documented exception).
   tenant per host** with its own client-side key; keys escrowed via paperkey offline outside Site A.
   Lab limitation: pbs-b lives on pve-site-b (root there can wipe it); production adds off-domain
   immutable copy. RPO 24 h; cross-site RTO ≈ 15 min + dataset size / WAN throughput. V-08 in v0.2.
-- Host audit: journals → `audit-sink-b` via `systemd-journal-upload`, plain HTTP inside `wg-oob`
-  (WireGuard authenticates). `Seal=` (Forward Secure Sealing) on, verification key offline.
+- Host audit (as built 2026-11-29, RFC F-34): **each PVE host seals its own journal** (journald
+  FSS, 15 min epochs; verification key per host in the Keychain `cloud-ref-fss / <site>/host`)
+  and uploads to `audit-sink-b` via `systemd-journal-upload`, plain HTTP inside `wg-oob`/`vmbr91`.
+  The sink keeps an unsealed off-host copy: FSS on journal-remote breaks on late uploads. Uploads
+  start at the journal's end at enrolment, retry forever; sink capped at 8 GiB.
   No Grafana apt repo on hypervisors.
 - ISO A.8.15 claim is scoped to tamper resistance against compromised guests/gateways.
 
@@ -434,6 +439,10 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/startup-check.sh` | Startup drill: config (onboot, startup per tier, probe never on boot, no Tofu drift); `pvenode stopall`/`startall --vms` on the kit VMs only: shutdown sequential in reverse order (PVE task log), tenant starts after the edge's up delay, edge ready (gate, `ip_forward=1`, DNS on the tenant VLAN) before the tenant starts (margin recorded), tenant DNS/NTP afterwards, non-kit guests not restarted. |
 | `lab/bootstrap-pve-host.sh` **`rotate-tokens`** | Regenerates kit token secrets in place (`pveum user token modify --regenerate`, new `TOKEN_DAYS` expiry) for tokens with ≤ `ROTATE_WITHIN_DAYS` (14) left, or all with `ROTATE_FORCE=1`; refuses while a secret still waits on the host; verifies expiry, privsep and unchanged token ACLs; logs `auth.notice`. The `tokens` stage also installs the daily expiry watch. |
 | `lab/verify/token-rotation-check.sh` | Rotation drill (rotates for real): old secrets 401 right after the host step, `fetch-tokens.sh` proves the new ones, permissions identical, fresh expiry, privsep, `tokens-check` + Tofu plan clean, expiry-watch drill (100-day threshold, `[drill]`-tagged) logs one warning per token. |
+| `lab/bootstrap-pve-host.sh` **`host-plane`** | Site B only (after the `firewall` stage added the `vmbr91` rules): `vmbr91` `10.90.252.1/24` (guarded like `vmbr90`); `apt-cacher-ng` from `/etc/cloud-ref/apt-cacher-ng` (Debian, security, PBS repo only, F-31); chrony serves `vmbr91`; `msp_oob` + `msp-oob.service` (tied to `wg-oob`, F-28) + ifupdown2 hook (F-35); pool `cloud-ref-hostplane`; Debian 13 image (SHA512 from cloud.debian.org, F-26); pbs-b 8220 and audit-sink-b 8221 via `qm` with guest firewalls before first boot, configured over SSH from the host (`/root/cloud-ref/hostplane/id_ed25519`): apt via the cache, NTP from the host, PBS + datastore, journal-remote (capped, restart-safe). |
+| `lab/bootstrap-pve-host.sh` **`audit-upload`** | Both hosts: per-host FSS key (verification key → `fetch-fss-key.sh`), journald sealing on, `systemd-journal-upload` to audit-sink-b starting at the journal's end (F-29), retrying forever (F-33). |
+| `lab/workstation/fetch-fss-key.sh` | `site-a`/`site-b`: moves a host's FSS verification key into the Keychain (`cloud-ref-fss`, `<site>/host`), proves the read-back, deletes the host copy. |
+| `lab/verify/hostplane-check.sh` | 58 checks: host plane on pve-site-b, cache allow/deny, `msp_oob`, VM firewalls and pool, OpenTofu tokens blind to the host plane, egress from inside the VMs, PBS/journal-remote, **Test 3 step 7** (E-01 from Site A and the operator, drops logged), audit arrival and per-host seal verification with the offline keys. |
 | `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
 | `tofu/spike-site-b.tf` | `edge-gw-b` 8201 (platform, `tier-edge`) from template 8290: WAN `vmbr0` on the Site B LAN (`SITE_B_EDGE_WAN_ADDR`, router forwards `SITE_B_WG0_PORT`), trunk `vmbr90` `201;202;210`. WAN NIC firewall: in only the `wg0` port (+ Day-0 SSH from `OPERATOR_LAN_IP` while `edge_b_day0_ssh`); out the LAN gateway, DROP all private ranges, then public (F-25). Site B providers `site_b_tenant`/`site_b_platform` on `10.90.253.2`. The contract carries `wg0_port`/`wg0_endpoint` per edge gateway (additive, schema 1). |
 | `lab/router/mikrotik-edge-gw-b.rsc.example` | dst-nat of `SITE_B_WG0_PORT` on the public address to edge-gw-b + LAN hairpin; filled copy gitignored. |
@@ -541,6 +550,22 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   new VMs get a targeted phase 1 instead (`-target` the new VM and its firewall module).
 - Site B's `startup` stage put edge-gw-b first; the operator's auto-start VMs there start
   about 45 s later after a host reboot (same trade-off as mailcow on Site A).
+
+**Lab findings (Site B host plane, 2026-11-29):**
+- Host plane runs: `vmbr91`, `apt-cacher-ng`, `msp_oob`, pbs-b, audit-sink-b; E-01 tested
+  (Test 3 step 7 in `hostplane-check.sh`). The workstation tunnel routes `10.90.252.20/32`
+  (pbs-b UI) via Site B; the macOS app deactivates the tunnel while editing it.
+- RFC F-26..F-35: unsigned Debian cloud image; missing libgcrypt silently disables FSS;
+  `wg-oob` restart drops `msp-oob` forwarding; upload history flood; cache served Ubuntu;
+  journal-remote sealing unusable (late entries) → hosts seal their own journals; uploader and
+  sink gave up after outages; ifupdown2 forces bridge forwarding on every reload.
+- Leftovers kept, not deleted: `/var/lib/cloud-ref/journal-remote-quarantine-f32/` on audit-sink-b
+  (10 remote journal copies from the sink-sealing attempts) and Keychain `cloud-ref-fss /
+  site-b/audit-sink-b` (the abandoned sink key). Both safe for the operator to remove.
+- Test 3 step 4 on Site B now tests the production `msp_oob` instead of loading and deleting a
+  temporary one (which would have removed E-01 routing).
+- PBS has no login for the operator yet (root has no password); tokens and namespaces come
+  with `pbs-keys`.
 
 **Lab findings (Test 3):**
 - **Spoofed operator source is accepted on both hosts.** `proxmox-firewall`'s built-in

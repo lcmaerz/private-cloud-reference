@@ -13,12 +13,16 @@
 #   bootstrap-pve-host.sh template          AlmaLinux 10 GenericCloud template (ASM-01), signed + verified
 #   bootstrap-pve-host.sh startup           Boot order of kit VMs from their tier-<name> tags (F-23)
 #   bootstrap-pve-host.sh rotate-tokens     Regenerate kit token secrets in place (token-rotation)
+#   bootstrap-pve-host.sh host-plane        Site B host plane: vmbr91, cache, msp_oob, pbs-b, audit-sink-b (E-01)
+#   bootstrap-pve-host.sh audit-upload      Host journals to audit-sink-b (both sites)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
 #   WG_OOB_ADDR          10.90.253.1/24 (site A) or 10.90.253.2/24 (site B)   required for wg-oob
 #   OPERATOR_WG_PUBKEY   the workstation's wg-oob public key                  required for wg-oob
 #   OPERATOR_WG_IP       default 10.90.253.10
+#   SITE_PEER_PUBKEY, SITE_PEER_ENDPOINT, SITE_PEER_ALLOWED
+#                        wg-oob: the other site's host as a peer (E-01); push-stage.sh sets them
 #   WG_OOB_PORT          default 51821 (ASM-02); push-stage.sh passes SITE_*_WG_OOB_PORT
 #   WAN_IF               firewall: WAN-facing interface, default: the default route's device
 #   FW_ROLLBACK_SECS     firewall: seconds until the automatic rollback, default 600
@@ -48,6 +52,14 @@ FW_TAILSCALE_TEMP="${FW_TAILSCALE_TEMP:-1}"
 FW_STATE_DIR="/root/cloud-ref/firewall"
 FW_ROLLBACK_UNIT="cloud-ref-fw-rollback"
 FW_MARKER="# Managed by bootstrap-pve-host.sh (stage firewall)"
+# Site B host plane (E-01): vmbr91, routed to wg-oob only by msp_oob.
+HP_BRIDGE="vmbr91"
+HP_NET="10.90.252.0/24"
+HP_HOST_IP="10.90.252.1"
+# wg-oob host-to-host peer (E-01), filled in by push-stage.sh from the other host.
+SITE_PEER_PUBKEY="${SITE_PEER_PUBKEY:-}"
+SITE_PEER_ENDPOINT="${SITE_PEER_ENDPOINT:-}"
+SITE_PEER_ALLOWED="${SITE_PEER_ALLOWED:-}"
 WG_DIR="/etc/wireguard"
 KEY_FILE="$WG_DIR/$WG_OOB_IF.key"
 CONF_FILE="$WG_DIR/$WG_OOB_IF.conf"
@@ -66,6 +78,8 @@ usage: bootstrap-pve-host.sh <stage>
   sdn                vmbr90 guest trunk, VLAN zone cloudref, tenant VNets and their ACLs
   template           AlmaLinux 10 template from a signed, checksummed image (needs VM_STORAGE)
   startup            Startup order/up/down of kit VMs from their tier-<name> tags
+  host-plane         Site B only: vmbr91, apt-cacher-ng, chrony, msp_oob, pbs-b, audit-sink-b (needs VM_STORAGE)
+  audit-upload       Host journals -> audit-sink-b (systemd-journal-upload), both sites
   rotate-tokens      New secret + expiry for kit tokens expiring within ROTATE_WITHIN_DAYS (14), ROTATE_FORCE=1: all
   status             Show what the stages have set up
 EOF
@@ -182,6 +196,22 @@ PostUp = wg set %i private-key $KEY_FILE
 PublicKey = $OPERATOR_WG_PUBKEY
 AllowedIPs = $OPERATOR_WG_IP/32
 EOF
+  if [[ -n "$SITE_PEER_PUBKEY" ]]; then
+    # E-01: the other site's host, only for the Site B host plane (site A: pbs-b and
+    # audit-sink-b; site B: pve-site-a). msp_oob on Site B allows exactly those flows.
+    valid_key "$SITE_PEER_PUBKEY" || die "SITE_PEER_PUBKEY is not a WireGuard public key"
+    [[ "$SITE_PEER_ENDPOINT" =~ ^[0-9.]+:[0-9]+$ ]] || die "SITE_PEER_ENDPOINT must be ip:port"
+    [[ "$SITE_PEER_ALLOWED" =~ ^[0-9./,]+$ ]] || die "SITE_PEER_ALLOWED must be a list of CIDRs"
+    cat >> "$tmp" <<EOF
+
+[Peer]
+# other site's host (E-01: Site B host plane only)
+PublicKey = $SITE_PEER_PUBKEY
+Endpoint = $SITE_PEER_ENDPOINT
+AllowedIPs = $SITE_PEER_ALLOWED
+PersistentKeepalive = 25
+EOF
+  fi
   if ! cmp -s "$tmp" "$CONF_FILE"; then
     install -m 600 "$tmp" "$CONF_FILE"
     changed=1
@@ -337,6 +367,12 @@ FW
     printf 'IN ACCEPT -i %s -p udp -dport %s # wg-oob transport\n' "$wan" "$WG_OOB_PORT"
     printf 'IN ACCEPT -i %s -source %s -p tcp -dport 8006 # PVE API, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
     printf 'IN ACCEPT -i %s -source %s -p tcp -dport 22 # SSH, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
+    if [[ "$(site_name)" == site-b ]]; then
+      # Site B host plane (E-01): host-plane VMs update through apt-cacher-ng and take time
+      # from the host; nothing else of theirs reaches the host.
+      printf 'IN ACCEPT -i %s -source %s -p tcp -dport 3142 # apt-cacher-ng for host-plane VMs\n' "$HP_BRIDGE" "$HP_NET"
+      printf 'IN ACCEPT -i %s -source %s -p udp -dport 123 # NTP for host-plane VMs\n' "$HP_BRIDGE" "$HP_NET"
+    fi
     if [[ "$FW_TAILSCALE_TEMP" == "1" ]]; then
       printf '# Temporary until the tailscaled-off card (INV-04):\n'
       printf 'IN ACCEPT -i tailscale0 # tailnet access\n'
@@ -614,6 +650,492 @@ $pending secret(s) waiting on the host. From the workstation:
 NEXT
 }
 
+# --- host-plane: Site B host plane (E-01, S-01) ------------------------------------------
+# Site B only. vmbr91 (10.90.252.0/24, no physical port, IPv6 off) carries the two host-plane
+# VMs; the host is 10.90.252.1 and their only way out:
+#   - apt-cacher-ng on 10.90.252.1:3142 from its own config dir, ForceManaged: Debian and
+#     Proxmox repos only
+#   - chrony on the host serves 10.90.252.0/24
+#   - msp_oob routes exactly pve-site-a -> pbs-b:8007 / audit-sink-b:19532 and operator ->
+#     pbs-b:8007 between wg-oob and vmbr91, logs and drops the rest; vmbr0 never forwards
+# The VMs are made here as root (INV-02: no OpenTofu token may attach vmbr91), Debian 13
+# genericcloud (no OpenPGP signature exists for it: SHA512SUMS from cloud.debian.org itself
+# over HTTPS, F-26), each with its guest firewall written before first boot (E-02), and
+# configured over SSH from the host with a key generated here. Host-plane VMs are Debian
+# (pbs-b, audit-sink-b): they update through the cache, which serves only Debian/Proxmox.
+#   pbs-b         8220  10.90.252.20  PBS (no-subscription repo), datastore `cloud-ref` on its own disk
+#   audit-sink-b  8221  10.90.252.21  systemd-journal-remote on 19532: the off-host copy of
+#                                     both hosts' journals (unsealed; the hosts seal, F-34)
+HP_POOL="cloud-ref-hostplane"
+HP_DIR="/root/cloud-ref/hostplane"
+HP_KEY="$HP_DIR/id_ed25519"
+HP_KNOWN="$HP_DIR/known_hosts"
+HP_IF_MARKER="#cloud-ref: host plane (host-plane stage). No physical port, host-only."
+HP_DATASTORE_GB="${HP_DATASTORE_GB:-200}"
+DEB_CLOUD_BASE="https://cloud.debian.org/images/cloud/trixie"
+ACNG_CONF="/etc/apt-cacher-ng/zz-cloud-ref.conf"   # earlier location, removed
+ACNG_DIR="/etc/cloud-ref/apt-cacher-ng"
+MSP_OOB_NFT="/etc/msp/msp_oob.nft"
+MSP_OOB_UNIT="/etc/systemd/system/msp-oob.service"
+FSS_DIR="/root/cloud-ref/fss"
+
+hp_vms() { # "vmid:name:ip:mem_mb:cores:disk_gb:extra_disk_gb" lines
+  printf '%s\n' "8220:pbs-b:10.90.252.20:4096:2:16:$HP_DATASTORE_GB" "8221:audit-sink-b:10.90.252.21:1024:2:16:0"
+}
+
+ensure_hp_bridge() {
+  if grep -qx "auto $HP_BRIDGE" "$NET_IF_FILE"; then
+    grep -qxF "$HP_IF_MARKER" "$NET_IF_FILE" || die "$HP_BRIDGE is already defined in $NET_IF_FILE but not by this stage"
+    return 0
+  fi
+  [[ ! -e /etc/network/interfaces.new ]] || die "/etc/network/interfaces.new exists: apply or revert the pending network changes first"
+  if ifquery -a -c 2>&1 | grep -qiE '\[ *fail *\]'; then
+    die "running network config differs from $NET_IF_FILE (ifquery -a -c): a reload would apply more than $HP_BRIDGE"
+  fi
+  ip link show "$HP_BRIDGE" >/dev/null 2>&1 && die "$HP_BRIDGE exists at runtime but not in $NET_IF_FILE"
+  local before after backup
+  before=$(host_net_fingerprint)
+  backup="$NET_IF_FILE.cloud-ref-$(date -u +%Y%m%dT%H%M%SZ)-hp"
+  cp -p "$NET_IF_FILE" "$backup"
+  cat >> "$NET_IF_FILE" <<IFACE
+
+auto $HP_BRIDGE
+iface $HP_BRIDGE inet static
+	address $HP_HOST_IP/24
+	bridge-ports none
+	bridge-stp off
+	bridge-fd 0
+	post-up sysctl -q -w net.ipv6.conf.$HP_BRIDGE.disable_ipv6=1
+$HP_IF_MARKER
+IFACE
+  if ! ifreload -a; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "ifreload failed; restored $NET_IF_FILE from $backup"
+  fi
+  after=$(host_net_fingerprint)
+  if [[ "$before" != "$after" ]]; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "host addresses or default routes changed during the reload; restored $NET_IF_FILE from $backup"
+  fi
+  log OK "$HP_BRIDGE added ($HP_HOST_IP/24, backup $backup); other host addresses and routes unchanged"
+}
+
+ensure_pkg() { # packages...
+  local missing="" p
+  for p in "$@"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $p"; done
+  [[ -z "$missing" ]] && return 0
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q $missing >/dev/null
+  log OK "installed$missing"
+}
+
+ensure_acng() {
+  ensure_pkg apt-cacher-ng
+  # Own config directory: Debian's acng.conf remaps Ubuntu, Kali, Arch, Fedora and more, and
+  # with ForceManaged every remapped repo is allowed; a later file cannot unmap them (F-31).
+  # apt-cacher-ng runs with -c $ACNG_DIR, which holds only this file.
+  local tmp changed=0
+  install -d -m 0755 "$ACNG_DIR"
+  tmp=$(mktemp)
+  cat > "$tmp" <<ACNG
+# Managed by bootstrap-pve-host.sh (stage host-plane). Host-plane VMs only ($HP_BRIDGE).
+CacheDir: /var/cache/apt-cacher-ng
+LogDir: /var/log/apt-cacher-ng
+SupportDir: /usr/lib/apt-cacher-ng
+ExThreshold: 4
+BindAddress: $HP_HOST_IP
+Port: 3142
+# Only the repositories remapped below may be fetched; no CONNECT tunnels, no report page.
+ForceManaged: 1
+PassThroughPattern: ^cloud-ref-never-matches\$
+Remap-debrep: http://deb.debian.org/debian ; http://deb.debian.org/debian
+Remap-secdeb: http://security.debian.org/debian-security ; http://deb.debian.org/debian-security
+Remap-pbsrep: http://download.proxmox.com/debian/pbs ; http://download.proxmox.com/debian/pbs
+ACNG
+  if ! cmp -s "$tmp" "$ACNG_DIR/acng.conf" 2>/dev/null; then install -m 0644 "$tmp" "$ACNG_DIR/acng.conf"; changed=1; fi
+  rm -f "$ACNG_CONF"   # the earlier drop-in into Debian's directory
+  cat > "$tmp" <<UNIT
+# Managed by bootstrap-pve-host.sh (stage host-plane)
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/apt-cacher-ng -c "$ACNG_DIR" ForeGround=1
+UNIT
+  install -d -m 0755 /etc/systemd/system/apt-cacher-ng.service.d
+  if ! cmp -s "$tmp" /etc/systemd/system/apt-cacher-ng.service.d/cloud-ref.conf 2>/dev/null; then
+    install -m 0644 "$tmp" /etc/systemd/system/apt-cacher-ng.service.d/cloud-ref.conf
+    systemctl daemon-reload; changed=1
+  fi
+  rm -f "$tmp"
+  systemctl enable apt-cacher-ng >/dev/null 2>&1
+  if (( changed )) || ! systemctl is-active --quiet apt-cacher-ng; then
+    systemctl restart apt-cacher-ng
+    log OK "apt-cacher-ng on $HP_HOST_IP:3142 from $ACNG_DIR, Debian and Proxmox repos only"
+  fi
+}
+
+ensure_hp_chrony() {
+  local f=/etc/chrony/conf.d/cloud-ref-hostplane.conf
+  if [[ "$(cat "$f" 2>/dev/null)" != "allow $HP_NET" ]]; then
+    printf 'allow %s\n' "$HP_NET" > "$f"
+    systemctl restart chrony
+    log OK "chrony serves $HP_NET"
+  fi
+}
+
+ensure_msp_oob() {
+  install -d -m 0755 /etc/msp
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp" <<'NFT'
+#!/usr/sbin/nft -f
+# /etc/msp/msp_oob.nft (pve-site-b): loaded by msp-oob.service, NEVER by nftables.service
+# (Debian's stock /etc/nftables.conf starts with `flush ruleset` and would wipe proxmox-firewall).
+# Managed by bootstrap-pve-host.sh (stage host-plane); RFC-001 section 5.
+table inet msp_oob {}
+delete table inet msp_oob
+
+table inet msp_oob {
+    chain forward {
+        type filter hook forward priority filter + 10; policy accept;
+        # policy accept + scoping: if br_netfilter pushes bridged guest frames through this
+        # hook, a blanket drop would cut every guest on the host.
+        iifname != { "wg-oob", "vmbr91" } oifname != { "wg-oob", "vmbr91" } accept
+        ct state established,related accept
+        ct state invalid drop
+        iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.20 tcp dport 8007  accept
+        iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.21 tcp dport 19532 accept
+        iifname "wg-oob" ip saddr 10.90.253.10 ip daddr 10.90.252.20 tcp dport 8007  accept
+        counter log prefix "msp_oob drop: " drop
+    }
+}
+NFT
+  nft -c -f "$tmp" || die "msp_oob ruleset does not validate"
+  local changed=0
+  if ! cmp -s "$tmp" "$MSP_OOB_NFT" 2>/dev/null; then install -m 0644 "$tmp" "$MSP_OOB_NFT"; changed=1; fi
+  cat > "$tmp" <<UNIT
+# Managed by bootstrap-pve-host.sh (stage host-plane)
+[Unit]
+Description=Host-plane forward rules (msp_oob)
+# Per-interface forwarding lives on the interface: a restart of wg-quick@wg-oob recreates
+# wg-oob with forwarding=0 (F-28). PartOf + WantedBy make every wg-oob (re)start set it again.
+After=network-online.target proxmox-firewall.service wg-quick@wg-oob.service
+Wants=network-online.target
+PartOf=wg-quick@wg-oob.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f $MSP_OOB_NFT
+ExecStartPost=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=1 net.ipv4.conf.$HP_BRIDGE.forwarding=1
+ExecReload=/usr/sbin/nft -f $MSP_OOB_NFT
+ExecStop=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=0 net.ipv4.conf.$HP_BRIDGE.forwarding=0
+
+[Install]
+WantedBy=multi-user.target wg-quick@wg-oob.service
+UNIT
+  if ! cmp -s "$tmp" "$MSP_OOB_UNIT" 2>/dev/null; then install -m 0644 "$tmp" "$MSP_OOB_UNIT"; systemctl daemon-reload; changed=1; fi
+  rm -f "$tmp"
+  # reenable: the WantedBy list changed (install symlinks under wg-quick@wg-oob too).
+  systemctl reenable msp-oob >/dev/null 2>&1
+  if (( changed )) || ! systemctl is-active --quiet msp-oob; then
+    systemctl restart msp-oob
+    log OK "msp_oob loaded (wg-oob <-> $HP_BRIDGE)"
+  fi
+  # ifupdown2 forces forwarding=1 on vmbr91 (an addressed bridge) on every reload, even with
+  # msp-oob stopped and its table gone (F-35). The hook ties it to msp-oob: 1 only while active.
+  local hook=/etc/network/if-up.d/cloud-ref-hostplane
+  tmp=$(mktemp)
+  cat > "$tmp" <<HOOK
+#!/bin/sh
+# Managed by bootstrap-pve-host.sh (stage host-plane): $HP_BRIDGE forwards only while msp_oob is loaded.
+[ "\$IFACE" = "$HP_BRIDGE" ] || exit 0
+if systemctl is-active --quiet msp-oob && nft list table inet msp_oob >/dev/null 2>&1; then v=1; else v=0; fi
+sysctl -q -w "net.ipv4.conf.$HP_BRIDGE.forwarding=\$v" >/dev/null 2>&1 || true
+HOOK
+  if ! cmp -s "$tmp" "$hook" 2>/dev/null; then install -m 0755 "$tmp" "$hook"; log OK "ifupdown2 hook $hook"; fi
+  rm -f "$tmp"
+  nft list table inet msp_oob >/dev/null 2>&1 || die "table inet msp_oob is not loaded"
+  [[ "$(sysctl -n net.ipv4.conf.wg-oob.forwarding)$(sysctl -n "net.ipv4.conf.$HP_BRIDGE.forwarding")" == 11 ]] \
+    || die "forwarding is not on for wg-oob/$HP_BRIDGE"
+}
+
+hp_image() { # -> path of the verified Debian 13 genericcloud image
+  install -d -m 700 "$IMAGE_DIR"
+  local d name sums want got
+  d=$(curl -fsS --proto =https -m 30 "$DEB_CLOUD_BASE/" | grep -oE 'href="20[0-9]{6}-[0-9]+/"' | sed 's/href="//; s|/"||' | sort -V | tail -1)
+  [[ -n "$d" ]] || die "no dated Debian 13 cloud build found at $DEB_CLOUD_BASE"
+  name="debian-13-genericcloud-amd64-$d.qcow2"
+  if [[ ! -s "$IMAGE_DIR/$name.sha512" ]]; then
+    # The checksum from the origin itself, no redirect to a mirror (the image may come from one).
+    sums=$(curl -fsS --proto =https --max-redirs 0 -m 30 "$DEB_CLOUD_BASE/$d/SHA512SUMS") || die "could not fetch SHA512SUMS from cloud.debian.org"
+    want=$(printf '%s\n' "$sums" | awk -v n="$name" '$2 == n {print $1}')
+    [[ "$want" =~ ^[0-9a-f]{128}$ ]] || die "no SHA512 for $name in SHA512SUMS"
+    printf '%s  %s\n' "$want" "$name" > "$IMAGE_DIR/$name.sha512"
+  fi
+  want=$(cut -d' ' -f1 "$IMAGE_DIR/$name.sha512")
+  if [[ ! -s "$IMAGE_DIR/$name" ]] || [[ "$(sha512sum "$IMAGE_DIR/$name" | cut -d' ' -f1)" != "$want" ]]; then
+    log INFO "downloading $DEB_CLOUD_BASE/$d/$name" >&2
+    curl -fSL --proto =https -m 1800 -o "$IMAGE_DIR/$name.part" "$DEB_CLOUD_BASE/$d/$name" >&2 || die "download failed"
+    got=$(sha512sum "$IMAGE_DIR/$name.part" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] || { rm -f "$IMAGE_DIR/$name.part"; die "SHA512 mismatch for $name"; }
+    mv "$IMAGE_DIR/$name.part" "$IMAGE_DIR/$name"
+    log OK "downloaded and verified $name (sha512 against cloud.debian.org's SHA512SUMS over HTTPS; F-26)" >&2
+  fi
+  printf '%s\n' "$IMAGE_DIR/$name"
+}
+
+hp_fw() { # vmid ip role -> <vmid>.fw (guest firewall, before first boot)
+  local f="/etc/pve/firewall/$1.fw" tmp
+  tmp=$(mktemp)
+  {
+    printf '# Managed by bootstrap-pve-host.sh (stage host-plane)\n[OPTIONS]\nenable: 1\nipfilter: 1\nmacfilter: 1\ndhcp: 0\nndp: 0\nradv: 0\npolicy_in: DROP\npolicy_out: DROP\n\n'
+    printf '[IPSET ipfilter-net0]\n%s\n\n[RULES]\n' "$2"
+    case "$3" in
+      pbs-b)
+        printf 'IN ACCEPT -source 10.90.253.1 -p tcp -dport 8007 # pve-site-a backups (E-01, via msp_oob)\n'
+        printf 'IN ACCEPT -source %s -p tcp -dport 8007 # pve-site-b backups\n' "$HP_HOST_IP"
+        printf 'IN ACCEPT -source %s -p tcp -dport 8007 # operator: PBS UI (via msp_oob)\n' "$OPERATOR_WG_IP" ;;
+      audit-sink-b)
+        printf 'IN ACCEPT -source 10.90.253.1 -p tcp -dport 19532 # pve-site-a journal upload (E-01, via msp_oob)\n'
+        printf 'IN ACCEPT -source %s -p tcp -dport 19532 # pve-site-b journal upload\n' "$HP_HOST_IP" ;;
+    esac
+    printf 'IN ACCEPT -source %s -p tcp -dport 22 # host-admin SSH from pve-site-b only\n' "$HP_HOST_IP"
+    printf 'OUT ACCEPT -dest %s -p tcp -dport 3142 # apt-cacher-ng\n' "$HP_HOST_IP"
+    printf 'OUT ACCEPT -dest %s -p udp -dport 123 # NTP\n' "$HP_HOST_IP"
+  } > "$tmp"
+  if ! cmp -s "$tmp" "$f" 2>/dev/null; then cp "$tmp" "$f"; log OK "guest firewall $f"; fi
+  rm -f "$tmp"
+}
+
+hp_ssh() { # ip -> run stdin as root on the VM
+  ssh -i "$HP_KEY" -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile="$HP_KNOWN" \
+    -o StrictHostKeyChecking=accept-new "ops@$1" "sudo -n bash -s"
+}
+
+ensure_hp_vm() { # vmid name ip mem cores disk extra image
+  local vmid=$1 name=$2 ip=$3 mem=$4 cores=$5 disk=$6 extra=$7 img=$8
+  if ! qm status "$vmid" >/dev/null 2>&1; then
+    qm create "$vmid" --name "$name" --memory "$mem" --cores "$cores" --cpu x86-64-v3 --machine q35 \
+      --scsihw virtio-scsi-single --net0 "virtio,bridge=$HP_BRIDGE,firewall=1" --serial0 socket \
+      --vga serial0 --agent enabled=1 --ostype l26 --pool "$HP_POOL" --onboot 1 \
+      --tags "cloud-ref;hostplane;tier-platform" \
+      --description "cloud-ref host plane: $name ($ip). Debian 13 genericcloud $(basename "$img"). Managed by the host-plane stage, not OpenTofu (INV-02)."
+    qm set "$vmid" --scsi0 "$VM_STORAGE:0,import-from=$img,discard=on,iothread=1" >/dev/null
+    qm disk resize "$vmid" scsi0 "${disk}G" >/dev/null
+    if (( extra > 0 )); then qm set "$vmid" --scsi1 "$VM_STORAGE:$extra,discard=on,iothread=1" >/dev/null; fi
+    qm set "$vmid" --ide2 "$VM_STORAGE:cloudinit" --boot order=scsi0 --ipconfig0 "ip=$ip/24,gw=$HP_HOST_IP" \
+      --ciuser ops --sshkeys "$HP_KEY.pub" --ciupgrade 0 --searchdomain msp.internal --nameserver 127.0.0.1 >/dev/null
+    ssh-keygen -R "$ip" -f "$HP_KNOWN" >/dev/null 2>&1 || true
+    log OK "VM $vmid $name created on $VM_STORAGE ($mem MB, $cores cores, ${disk}G$( (( extra > 0 )) && echo " + ${extra}G datastore"))"
+  fi
+  hp_fw "$vmid" "$ip" "$name"
+  if [[ "$(qm status "$vmid" | awk '{print $2}')" != running ]]; then
+    qm start "$vmid"
+    log OK "VM $vmid $name started"
+  fi
+  local i
+  for i in $(seq 1 60); do
+    echo true | hp_ssh "$ip" >/dev/null 2>&1 && return 0
+    sleep 5
+  done
+  die "$name ($ip) not reachable over SSH from the host after 5 minutes"
+}
+
+hp_base_cfg() { # -> script: apt through the cache, NTP from the host
+  cat <<'CFG'
+set -eu
+cloud-init status --wait >/dev/null 2>&1 || true
+rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
+cat > /etc/apt/sources.list.d/debian.sources <<'SRC'
+# Managed by bootstrap-pve-host.sh (stage host-plane): through apt-cacher-ng on the host.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.debian.org/debian-security
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+SRC
+printf 'Acquire::http::Proxy "http://10.90.252.1:3142";\nAcquire::https::Proxy "DIRECT";\n' > /etc/apt/apt.conf.d/90cloud-ref-proxy
+mkdir -p /etc/systemd/timesyncd.conf.d
+printf '[Time]\nNTP=10.90.252.1\nFallbackNTP=\n' > /etc/systemd/timesyncd.conf.d/cloud-ref.conf
+systemctl restart systemd-timesyncd 2>/dev/null || true
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q >/dev/null
+apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade >/dev/null
+echo base=ok
+CFG
+}
+
+hp_pbs_cfg() { # proxmox keyring (base64) -> script
+  cat <<CFG
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+echo '$1' | base64 -d > /usr/share/keyrings/proxmox-archive-keyring.gpg
+cat > /etc/apt/sources.list.d/pbs.sources <<'SRC'
+# Managed by bootstrap-pve-host.sh (stage host-plane)
+Types: deb
+URIs: http://download.proxmox.com/debian/pbs
+Suites: trixie
+Components: pbs-no-subscription
+Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+SRC
+apt-get update -q >/dev/null
+dpkg-query -W -f='\${Status}' proxmox-backup-server 2>/dev/null | grep -q 'install ok installed' \
+  || apt-get install -y -q --no-install-recommends proxmox-backup-server >/dev/null
+dev=/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+[ -e "\$dev" ] || { echo "datastore disk missing"; exit 1; }
+blkid "\$dev" >/dev/null 2>&1 || mkfs.ext4 -q -L pbs-cloudref "\$dev"
+mkdir -p /mnt/datastore/cloud-ref-disk
+grep -q 'LABEL=pbs-cloudref' /etc/fstab || echo 'LABEL=pbs-cloudref /mnt/datastore/cloud-ref-disk ext4 defaults,nofail 0 2' >> /etc/fstab
+mountpoint -q /mnt/datastore/cloud-ref-disk || mount /mnt/datastore/cloud-ref-disk
+proxmox-backup-manager datastore list --output-format json | grep -q '"name":"cloud-ref"' \
+  || proxmox-backup-manager datastore create cloud-ref /mnt/datastore/cloud-ref-disk/store >/dev/null
+echo pbs=\$(systemctl is-active proxmox-backup-proxy)
+echo listen=\$(ss -Htln 'sport = :8007' | wc -l)
+echo datastore=\$(proxmox-backup-manager datastore list --output-format json | grep -c '"name":"cloud-ref"')
+CFG
+}
+
+hp_audit_cfg() {
+  cat <<'CFG'
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+dpkg-query -W -f='${Status}' systemd-journal-remote 2>/dev/null | grep -q 'install ok installed' \
+  || apt-get install -y -q systemd-journal-remote >/dev/null
+mkdir -p /etc/systemd/journal-remote.conf.d /etc/systemd/system/systemd-journal-remote.service.d
+# An off-host copy, not the seal: FSS on journal-remote cannot survive uploads that lag
+# across a seal epoch (F-34), so each PVE host seals its own journal (audit-upload stage).
+# MaxUse/KeepFree: the sink must never fill its disk (16G; F-29).
+printf '[Remote]\nSeal=no\nSplitMode=host\nMaxUse=8G\nKeepFree=2G\n' > /etc/systemd/journal-remote.conf.d/cloud-ref.conf
+# Plain HTTP: uploads arrive over wg-oob (WireGuard authenticates) or from the local host.
+# StartLimitIntervalSec=0 + Restart: a burst of restarts must not leave the sink (and its
+# socket) failed for good (F-33).
+printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nRestart=on-failure\nRestartSec=5s\nExecStart=\nExecStart=/usr/lib/systemd/systemd-journal-remote --listen-http=-3 --output=/var/log/journal/remote/\n' \
+  > /etc/systemd/system/systemd-journal-remote.service.d/cloud-ref.conf
+# Leftovers of the sink-side sealing attempt (F-30, F-32): local journald seals normally again.
+rm -f /etc/systemd/journald.conf.d/cloud-ref.conf /usr/local/sbin/cloud-ref-journal-remote-archive
+mkdir -p /var/log/journal/remote
+chown systemd-journal-remote:systemd-journal-remote /var/log/journal/remote
+systemctl daemon-reload
+systemctl restart systemd-journald
+systemctl enable --now systemd-journal-remote.socket >/dev/null 2>&1
+systemctl reset-failed systemd-journal-remote.service systemd-journal-remote.socket >/dev/null 2>&1 || true
+systemctl restart systemd-journal-remote.socket
+echo socket=$(systemctl is-active systemd-journal-remote.socket)
+echo listen=$(ss -Htln 'sport = :19532' | wc -l)
+CFG
+}
+
+stage_host_plane() {
+  require_root
+  require_pve
+  [[ "$(site_name)" == site-b ]] || die "the host plane lives on Site B only (E-01)"
+  [[ -n "$VM_STORAGE" ]] || die "VM_STORAGE is required (SITE_B_VM_STORAGE in .env)"
+  [[ "$HP_DATASTORE_GB" =~ ^[0-9]+$ ]] || die "HP_DATASTORE_GB must be a number"
+  grep -q -- "-i $HP_BRIDGE -source $HP_NET -p tcp -dport 3142" "/etc/pve/nodes/$(hostname -s)/host.fw" 2>/dev/null \
+    || die "host.fw has no $HP_BRIDGE rules yet: run the firewall stage (and firewall-confirm) on site-b first"
+
+  ensure_hp_bridge
+  ensure_pkg nftables curl
+  ensure_acng
+  ensure_hp_chrony
+  ensure_msp_oob
+  ensure_pool "$HP_POOL" "cloud-ref: Site B host plane (no OpenTofu token has any ACL here)"
+
+  install -d -m 700 "$HP_DIR" "$FSS_DIR"
+  [[ -s "$HP_KEY" ]] || { ssh-keygen -q -t ed25519 -N '' -C "cloud-ref host-plane admin ($(hostname -s))" -f "$HP_KEY"; log OK "host-plane admin key $HP_KEY"; }
+
+  local img line vmid name ip mem cores disk extra r key
+  img=$(hp_image)
+  while IFS=: read -r vmid name ip mem cores disk extra; do
+    ensure_hp_vm "$vmid" "$name" "$ip" "$mem" "$cores" "$disk" "$extra" "$img"
+    r=$(hp_base_cfg | hp_ssh "$ip") || die "$name: base config failed"
+    [[ "$(printf '%s\n' "$r" | sed -n 's/^base=//p')" == ok ]] || die "$name: base config did not finish"
+  done < <(hp_vms)
+
+  r=$(hp_pbs_cfg "$(base64 -w0 /usr/share/keyrings/proxmox-archive-keyring.gpg)" | hp_ssh 10.90.252.20) || die "pbs-b: PBS config failed"
+  [[ "$(printf '%s\n' "$r" | sed -n 's/^pbs=//p')/$(printf '%s\n' "$r" | sed -n 's/^listen=//p')/$(printf '%s\n' "$r" | sed -n 's/^datastore=//p')" == active/[1-9]*/1 ]] \
+    || die "pbs-b: PBS not up as expected ($(printf '%s' "$r" | tr '\n' ' '))"
+  log OK "pbs-b: proxmox-backup-proxy active on :8007, datastore cloud-ref"
+
+  r=$(hp_audit_cfg | hp_ssh 10.90.252.21) || die "audit-sink-b: journal-remote config failed"
+  [[ "$(printf '%s\n' "$r" | sed -n 's/^socket=//p')" == active ]] || die "audit-sink-b: journal-remote socket not active"
+  log OK "audit-sink-b: systemd-journal-remote on :19532 (off-host copy; the hosts seal, F-34)"
+
+  cat <<NEXT
+[OK] host-plane stage done on $(hostname -s): $HP_BRIDGE $HP_HOST_IP/24, apt-cacher-ng, chrony, msp_oob,
+     pbs-b 10.90.252.20 (datastore cloud-ref, ${HP_DATASTORE_GB}G), audit-sink-b 10.90.252.21 (journal-remote copy)
+Next:
+  lab/push-stage.sh site-b startup                 (boot order from tier-platform)
+  lab/push-stage.sh site-a wg-oob; ... site-b wg-oob   (E-01 host peer)
+  lab/push-stage.sh site-a audit-upload; ... site-b audit-upload   (host sealing + upload)
+  lab/workstation/fetch-fss-key.sh site-a; ... site-b            (FSS verification keys)
+  lab/verify/hostplane-check.sh
+NEXT
+}
+
+# --- audit-upload: host journals -> audit-sink-b (both sites) --------------------------
+# systemd-journal-upload over plain HTTP: Site A reaches audit-sink-b through the E-01
+# wg-oob peer and msp_oob, Site B over vmbr91. WireGuard authenticates the path from Site A.
+stage_audit_upload() {
+  require_root
+  require_pve
+  ensure_pkg systemd-journal-remote libgcrypt20
+  # Forward Secure Sealing on this host's own journal (F-34): journald is the only writer and
+  # writes in real time, so the seal epochs hold. The verification key goes to
+  # fetch-fss-key.sh (Keychain), never printed; the sealing key stays and evolves here.
+  local fss key
+  fss="/var/log/journal/$(cat /etc/machine-id)/fss"
+  [[ -d /var/log/journal ]] || die "no persistent journal (/var/log/journal): sealing needs one"
+  if [[ ! -s "$fss" ]]; then
+    install -d -m 700 "$FSS_DIR"
+    key=$(journalctl --setup-keys --interval=15min </dev/null 2>/dev/null) || key=""
+    [[ -n "$key" && -s "$fss" ]] || die "journalctl --setup-keys did not produce an FSS key"
+    ( umask 077; printf '%s\n' "$key" > "$FSS_DIR/host.verify" )
+    key=""
+    journalctl --rotate >/dev/null 2>&1   # the next file is the first sealed one
+    log OK "journal sealing (FSS, 15 min epochs) on $(hostname -s); verification key waiting for fetch-fss-key.sh"
+  fi
+  systemd-analyze cat-config systemd/journald.conf 2>/dev/null | grep -qE '^Seal=(no|false|0)' \
+    && die "journald has Seal=no configured: host sealing would be off"
+  local f=/etc/systemd/journal-upload.conf.d/cloud-ref.conf want
+  want=$(printf '# Managed by bootstrap-pve-host.sh (stage audit-upload)\n[Upload]\nURL=http://10.90.252.21:19532\n')
+  install -d -m 0755 /etc/systemd/journal-upload.conf.d
+  if [[ "$(cat "$f" 2>/dev/null)" != "$want" ]]; then
+    printf '%s\n' "$want" > "$f"
+    log OK "journal upload to audit-sink-b (10.90.252.21:19532)"
+  fi
+  # First start only: begin at the current end of the journal, not at the oldest entry. The
+  # host keeps its own history; uploading weeks of it at once would fill audit-sink-b (F-29).
+  local st=/var/lib/private/systemd/journal-upload/state cur
+  if [[ ! -s "$st" ]]; then
+    cur=$(journalctl -n 1 -o export 2>/dev/null | sed -n 's/^__CURSOR=//p')
+    [[ -n "$cur" ]] || die "could not read the current journal cursor"
+    install -d -m 0700 "$(dirname "$st")"
+    printf 'LAST_CURSOR=%s\n' "$cur" > "$st"
+    log OK "upload starts at the current end of the journal (earlier entries stay on this host)"
+  fi
+  # The uploader must outlast any sink outage: the stock unit gives up after five quick
+  # failures and then ships nothing until someone notices (F-33).
+  local d=/etc/systemd/system/systemd-journal-upload.service.d
+  want=$(printf '# Managed by bootstrap-pve-host.sh (stage audit-upload)\n[Unit]\nStartLimitIntervalSec=0\n[Service]\nRestart=always\nRestartSec=10s\n')
+  install -d -m 0755 "$d"
+  if [[ "$(cat "$d/cloud-ref.conf" 2>/dev/null)" != "$want" ]]; then
+    printf '%s\n' "$want" > "$d/cloud-ref.conf"
+    systemctl daemon-reload
+    log OK "journal upload retries every 10 s without a start limit"
+  fi
+  systemctl reset-failed systemd-journal-upload >/dev/null 2>&1 || true
+  systemctl enable systemd-journal-upload >/dev/null 2>&1
+  systemctl restart systemd-journal-upload
+  sleep 5
+  systemctl is-active --quiet systemd-journal-upload || die "systemd-journal-upload is not running: $(journalctl -u systemd-journal-upload -n 3 --no-pager -q | tail -1)"
+  log OK "systemd-journal-upload active on $(hostname -s)"
+}
+
 # --- rotate-tokens: new secret, new expiry, same token and ACLs (token-rotation card) ----
 # `pveum user token modify --regenerate` replaces the secret in place: the token ID, its
 # privsep flag and its ACLs stay, the old secret stops working at once. Rotates the kit
@@ -685,8 +1207,8 @@ sdn_vnets() { # site -> "vnet:tag:alias:tenant-acl(1|0)" lines
   esac
 }
 
-host_net_fingerprint() { # what must not change when vmbr90 is added
-  { ip -4 -o addr show | grep -v -e ' vnet' -e " $GUEST_BRIDGE" | awk '{print $2, $4}'
+host_net_fingerprint() { # what must not change when vmbr90/vmbr91 are added
+  { ip -4 -o addr show | grep -v -e ' vnet' -e " $GUEST_BRIDGE" -e " $HP_BRIDGE" | awk '{print $2, $4}'
     ip -4 route show default; ip -6 route show default
   } | sort
 }
@@ -785,6 +1307,20 @@ ensure_guest_net_sysctl() { # site
     install -m 0644 "$tmp" "$GUEST_SYSCTL"
     log OK "wrote $GUEST_SYSCTL"
   fi
+  rm -f "$tmp"
+  # ifupdown2 sets forwarding=1 on every bridge with an address, a VLAN upper or no inet
+  # method, on every (re)load, SDN apply included, after udev applied the file (F-35). Its
+  # if-up.d hooks run after its own modules, so the hook puts the file's values back.
+  local hook=/etc/network/if-up.d/cloud-ref-guest-nets
+  tmp=$(mktemp)
+  cat > "$tmp" <<HOOK
+#!/bin/sh
+# Managed by bootstrap-pve-host.sh (stage sdn): the host is not a router on guest networks
+# (RFC F-22). ifupdown2 forces forwarding=1 on bridges on every (re)load (F-35).
+grep -q "\\.\$IFACE\\." "$GUEST_SYSCTL" 2>/dev/null || exit 0
+sysctl -q -e -p "$GUEST_SYSCTL" >/dev/null 2>&1 || true
+HOOK
+  if ! cmp -s "$tmp" "$hook" 2>/dev/null; then install -m 0755 "$tmp" "$hook"; log OK "ifupdown2 hook $hook"; fi
   rm -f "$tmp"
   sysctl -q -p "$GUEST_SYSCTL" >/dev/null
 }
@@ -1075,6 +1611,8 @@ case "${1:-}" in
   template) stage_template ;;
   startup) stage_startup ;;
   rotate-tokens) stage_rotate_tokens ;;
+  host-plane) stage_host_plane ;;
+  audit-upload) stage_audit_upload ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

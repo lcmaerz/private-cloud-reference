@@ -12,7 +12,7 @@
 #      restarted, both must still be there and steps 1-3 must still hold; then it is removed
 #   5  vmbr0 not forwarding; nftables.service can't flush proxmox-firewall
 #   6  br_netfilter recorded; guests on vmbr0 still reachable with msp_oob loaded
-#   (7, pve-site-a -> pbs-b through msp_oob, needs Site B's host plane: Sprint 2)
+#   7  pve-site-a -> pbs-b through msp_oob: lab/verify/hostplane-check.sh (test3.step7.*)
 # Writes evidence/test-3-<site>-<timestamp>.json (local, gitignored). Bash 3.2.
 set -u
 
@@ -182,8 +182,14 @@ step3 step3
 g0=$(guest_reach)
 [ -n "${spoof_detail:-}" ] && echo "        $spoof_detail"
 
-# 4. msp_oob coexistence
-record step4.msp_oob_loaded yes "$(val "$(msp_oob_load)" loaded)"
+# 4. msp_oob coexistence. Where the host plane runs (msp-oob.service on Site B), the real
+#    table is tested and left alone; elsewhere the RFC table is loaded temporarily.
+real_oob=$(echo 'systemctl is-active msp-oob 2>/dev/null' | hsh)
+if [ "$real_oob" = active ]; then
+  record step4.msp_oob_loaded yes "$(echo 'nft list table inet msp_oob >/dev/null 2>&1 && echo yes || echo no' | hsh)"
+else
+  record step4.msp_oob_loaded yes "$(val "$(msp_oob_load)" loaded)"
+fi
 t0=$(val "$(tables)" tables)
 echo "systemctl restart proxmox-firewall; sleep 6" | hsh >/dev/null 2>&1
 t1=$(val "$(tables)" tables)
@@ -211,9 +217,14 @@ record step5.nftables_service_cannot_flush yes "$([ "$nfs" != enabled ] || [ "$n
 echo "        br_netfilter loaded: $(val "$h" br_netfilter), bridge-nf-call-iptables: $(val "$h" bridge_nf_call_iptables), forwarding set in: $(val "$h" forwarding_source)"
 record step6.br_netfilter_recorded yes yes
 
-# Remove the temporary msp_oob table again.
-echo 'nft delete table inet msp_oob 2>/dev/null; rm -f /root/cloud-ref/msp_oob-t3.nft; nft list tables | grep -c msp_oob' | hsh > /dev/null 2>&1
-record cleanup.msp_oob_removed "" "$(val "$(tables)" tables | grep -o 'inet/msp_oob')"
+if [ "$real_oob" = active ]; then
+  # The production table stays; it must still be there with forwarding on after the restart.
+  record cleanup.real_msp_oob_kept "inet/msp_oob 11" "$(val "$(tables)" tables | grep -o 'inet/msp_oob') $(echo 'echo $(sysctl -n net.ipv4.conf.wg-oob.forwarding)$(sysctl -n net.ipv4.conf.vmbr91.forwarding)' | hsh)"
+else
+  # Remove the temporary msp_oob table again.
+  echo 'nft delete table inet msp_oob 2>/dev/null; rm -f /root/cloud-ref/msp_oob-t3.nft; nft list tables | grep -c msp_oob' | hsh > /dev/null 2>&1
+  record cleanup.msp_oob_removed "" "$(val "$(tables)" tables | grep -o 'inet/msp_oob')"
+fi
 
 printf '{"test":"test-3","site":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' "$site" "$ts" "$checks" "$all_pass" > "$out"
 echo "    evidence: $repo/$out"
