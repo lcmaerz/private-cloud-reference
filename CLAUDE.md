@@ -306,11 +306,16 @@ have no order and start after the kit, about 45 s later than before (operator OK
   monitor in a third location, which judges split-brain. Paging template carries only
   alert name, severity, site, internal runbook URL.
 
-### Regex corpus (Sprint 2 target)
+### Regex corpus (built 2026-11-29)
 Per-country IBAN length table (CH, LI, DE, AT, FR, IT) with word boundaries; dotted AHV
 `\b756\.\d{4}\.\d{4}\.\d{2}\b`; undotted AHV only with context keywords (`ahv`, `avs`, `navs`,
 `ssn`, `sozialvers`); PAN by BIN prefix. Negative corpus must pass untouched: `TLS13 HANDSHAKE
-COMPLETE`, UUIDs, 32-char hex request/trace IDs.
+COMPLETE`, UUIDs, 32-char hex request/trace IDs. As built: `config/scrub/patterns.json` (11 RE2
+patterns, one capture group each = what `stage.replace` replaces) and `corpus.json` (34 positive,
+27 negative, published test values only); `lab/verify/regex-corpus-check.sh` runs them through Go
+`regexp` (Alloy's engine) plus three must-fail mutants. Grouped PANs need a separator in every gap
+(UUID-safe); a bare 13-digit number starting with 4 is redacted (Visa 13, accepted). The Alloy
+config gets rendered from the same file with `sec-receivers`.
 
 ### PKI
 Offline root → step-ca intermediates **ca-a** and **ca-b** (each site renews locally, so a Site A
@@ -464,6 +469,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/pki.yml` | CAs: verified step-ca/step-cli RPMs pushed (no egress; `disablerepo: *`), key and passwords generated on the CA, CSR signed by the root on the workstation, JWK provisioner, `ca.json` with per-site policy and 7-day cap, `step-ca` on 443. Platform hosts: root trust, host certificate from a one-time token, hourly renewal timer. Idempotent. |
 | `lab/verify/pki-check.sh` | 57 checks with `--drill`: root offline, intermediate constraints, per-site policy refusals, host certificates and renewal, S-02 drill (ca-a down). |
 | `lab/verify/reenroll-check.sh` | 31 checks, `[host]` (default edge-gw-a): renewal threshold, renewal failure logged with hours left, a 5-minute certificate expires (unit fails, crit, CA refuses renewal), `pki.yml` re-enrols it, `-e reenroll=true` re-keys and the old certificate's renewal is refused as revoked. |
+| `config/scrub/` + `lab/verify/regex-corpus-check.sh` | Redaction patterns and corpus as data; 131 checks via `lab/verify/scrub` (Go, stdlib: RE2 + `stage.replace` semantics): compile, one group, coverage, exact positive output, stable re-scrub, negatives unchanged, mutants caught. |
 | `tofu/repo.tf` | `repo-sync-a` 8113 and `repo-serve-a` 8111 (VLAN 101, platform). Firewalls: sync out 443 anywhere + SSH to serve; serve in 80 from Site A ranges + SSH from gateway and sync. Tenant and ca-a firewalls allow out 80 to `.11`. |
 | `playbooks/vars/site-a.yml` exceptions | `edge_wan_egress` (repo-sync-a 443, masqueraded, counter `repo_sync_wan`), `edge_internal_flows` (VLAN 110/120 → repo-serve-a:80, counters `vlan1x0_to_repo`), `edge_dns_recursive` (repo-sync-a). The only forwarding the gateway does. |
 | `playbooks/repo.yml` | Package list from the clients; repo-sync-a: HTTPS mirrors, tools, mirror key and push key generated there, `cloud-ref-repo sync\|promote\|push\|status`, daily timer; repo-serve-a: push account bound to `cloud-ref-repo-receive` (signature check, atomic swap), nginx from its own snapshot, GET only; clients: mirror as the only repo, both checks, freshness timer. |

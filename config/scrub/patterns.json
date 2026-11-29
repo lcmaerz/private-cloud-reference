@@ -1,0 +1,84 @@
+{
+  "_doc": [
+    "Regex redaction for log pipelines (card regex-corpus, T6). Second line of defence: C3/C4 logs pass an",
+    "allowlist of structured fields first; regex redaction runs on what remains, in this order.",
+    "Engine: RE2 (Go regexp), as used by Alloy's loki.process stage.replace. Each expression has exactly one",
+    "capture group, the sensitive part; stage.replace replaces the group, context outside it (a keyword) stays.",
+    "Over-redaction is the safe direction, but the negative corpus (UUIDs, hex IDs, timestamps, TLS13 HANDSHAKE",
+    "COMPLETE) must pass untouched. Checked by lab/verify/regex-corpus-check.sh against corpus.json.",
+    "IBANs: per-country length and structure (CH, LI, DE, AT, FR, IT), compact or with single spaces between",
+    "characters (print form groups of 4); upper case only (canonical form); no mod-97 check (regex cannot).",
+    "Undotted AHV numbers are redacted only after a context keyword: a bare 13-digit 756... stays (order",
+    "numbers, millisecond timestamps). PANs by BIN prefix and length: Visa 13/16/19, Mastercard 51-55 and",
+    "2221-2720 (16), Amex 34/37 (15); grouped forms need a separator in every gap, which keeps UUIDs intact.",
+    "Not covered: IBANs of other countries, Luhn validation, card brands beyond these three."
+  ],
+  "patterns": [
+    {
+      "name": "ahv_dotted",
+      "class": "ahv",
+      "expression": "\\b(756\\.\\d{4}\\.\\d{4}\\.\\d{2})\\b",
+      "replace": "[REDACTED:ahv]"
+    },
+    {
+      "name": "ahv_keyword",
+      "class": "ahv",
+      "expression": "(?i)\\b(?:ahv|avs|navs|ssn|sozialvers\\w*)\\b[^0-9\\n]{0,24}\\b(756\\d{10})\\b",
+      "replace": "[REDACTED:ahv]"
+    },
+    {
+      "name": "iban_ch",
+      "class": "iban",
+      "expression": "\\b(CH\\d{2}(?: ?\\d){5}(?: ?[0-9A-Z]){12})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "iban_li",
+      "class": "iban",
+      "expression": "\\b(LI\\d{2}(?: ?\\d){5}(?: ?[0-9A-Z]){12})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "iban_de",
+      "class": "iban",
+      "expression": "\\b(DE\\d{2}(?: ?\\d){18})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "iban_at",
+      "class": "iban",
+      "expression": "\\b(AT\\d{2}(?: ?\\d){16})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "iban_fr",
+      "class": "iban",
+      "expression": "\\b(FR\\d{2}(?: ?\\d){10}(?: ?[0-9A-Z]){11}(?: ?\\d){2})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "iban_it",
+      "class": "iban",
+      "expression": "\\b(IT\\d{2} ?[A-Z](?: ?\\d){10}(?: ?[0-9A-Z]){12})\\b",
+      "replace": "[REDACTED:iban]"
+    },
+    {
+      "name": "pan_visa_mc_16",
+      "class": "pan",
+      "expression": "\\b((?:4\\d{3}|5[1-5]\\d{2}|2(?:22[1-9]|2[3-9]\\d|[3-6]\\d{2}|7[01]\\d|720))(?:\\d{12}|(?:[ -]\\d{4}){3}))\\b",
+      "replace": "[REDACTED:pan]"
+    },
+    {
+      "name": "pan_visa_13_19",
+      "class": "pan",
+      "expression": "\\b(4\\d{12}(?:\\d{6})?)\\b",
+      "replace": "[REDACTED:pan]"
+    },
+    {
+      "name": "pan_amex",
+      "class": "pan",
+      "expression": "\\b(3[47]\\d{2}(?:\\d{11}|[ -]\\d{6}[ -]\\d{5}))\\b",
+      "replace": "[REDACTED:pan]"
+    }
+  ]
+}
