@@ -18,7 +18,7 @@
 #                 SITE_A_WG0_PORT / SITE_B_WG0_PORT (default 51820)
 #                 (NG-04: not in Git)
 #                 VM_SSH_PUBKEY_FILE (default ~/.ssh/cloud-ref_ed25519.pub)
-# From Keychain:  cloud-ref-pve   site-a/tofu-tenant@pve!cloud-ref, site-a/tofu-platform@pve!cloud-ref
+# From Keychain:  cloud-ref-pve   site-a/tofu-tenant@pve!cloud-ref, site-a/tofu-tenant-b@pve!cloud-ref, site-a/tofu-platform@pve!cloud-ref
 #                 cloud-ref-tofu  state-passphrase
 # Secrets reach tofu as TF_VAR_* environment variables of this process only; they are
 # never printed or written to disk. Losing the passphrase means losing the state: keep an
@@ -68,6 +68,9 @@ need "Keychain cloud-ref-tofu/state-passphrase (run: tofu/run.sh init-passphrase
 s=$(kc cloud-ref-pve 'site-a/tofu-tenant@pve!cloud-ref' || true)
 need "Keychain site-a tenant token (lab/workstation/fetch-tokens.sh site-a)" "$s"
 TF_VAR_site_a_tenant_token="tofu-tenant@pve!cloud-ref=$s"
+s=$(kc cloud-ref-pve 'site-a/tofu-tenant-b@pve!cloud-ref' || true)
+need "Keychain site-a tenant B token (lab/workstation/fetch-tokens.sh site-a)" "$s"
+TF_VAR_site_a_tenant_b_token="tofu-tenant-b@pve!cloud-ref=$s"
 s=$(kc cloud-ref-pve 'site-a/tofu-platform@pve!cloud-ref' || true)
 need "Keychain site-a platform token (lab/workstation/fetch-tokens.sh site-a)" "$s"
 TF_VAR_site_a_platform_token="tofu-platform@pve!cloud-ref=$s"
@@ -109,7 +112,7 @@ TF_VAR_site_b_public_ip=$(printf '%s' "${SITE_B_WG_ENDPOINT:-}" | cut -d: -f1)
 TF_VAR_operator_lan_ip=${OPERATOR_LAN_IP:-}
 TF_VAR_site_a_wg0_port=${SITE_A_WG0_PORT:-51820}
 TF_VAR_site_b_wg0_port=${SITE_B_WG0_PORT:-51820}
-export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_platform_token \
+export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_tenant_b_token TF_VAR_site_a_platform_token \
   TF_VAR_site_a_node TF_VAR_site_a_vm_storage TF_VAR_site_a_edge_wan_address \
   TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip \
   TF_VAR_site_b_tenant_token TF_VAR_site_b_platform_token TF_VAR_site_b_node \

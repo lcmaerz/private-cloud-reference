@@ -98,6 +98,16 @@ if use_token tofu-tenant@pve; then
 else
   record tenant.keychain present missing
 fi
+if [ "$site" = site-a ]; then
+  if use_token tofu-tenant-b@pve; then
+    record tenant_b.use_own_vnet yes "$(can_use "/sdn/zones/$zone/vnettb")"
+    record tenant_b.use_tenant_a_vnet no "$(can_use "/sdn/zones/$zone/vnetta")"
+    record tenant_b.use_vmbr0 no "$(can_use /sdn/zones/localnetwork/vmbr0)"
+    record tenant_b.use_vmbr90 no "$(can_use /sdn/zones/localnetwork/vmbr90)"
+  else
+    record tenant_b.keychain present missing
+  fi
+fi
 if use_token tofu-platform@pve; then
   record platform.use_vmbr0 yes "$(can_use /sdn/zones/localnetwork/vmbr0)"
   record platform.use_vmbr90 yes "$(can_use /sdn/zones/localnetwork/vmbr90)"

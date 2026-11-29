@@ -257,15 +257,15 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 | VM | Site | Network | Role |
 | --- | --- | --- | --- |
 | edge-gw-a | A | vmbr0 + vmbr90 trunk | nftables, `wg0`, DNS, NTP, SSH bastion |
-| alloy-gw-a | A | 101 | per-tenant receivers, scrubbing, 512 MB WAL |
+| alloy-gw-a | A | 101 | 8110 `.10`: per-tenant receivers, scrubbing, 512 MB WAL |
 | repo-sync-a | A | 101 | WAN 443 only, no tenant ingress; dated snapshots; signs repodata |
 | repo-serve-a | A | 101 | plain HTTP to tenants, no WAN |
 | ca-a | A | 101 | step-ca intermediate A |
 | tenant-a-app-01 | A | 110 | Tenant A (C3), Alloy agent, auditd + yara canary |
-| tenant-b-app-01 | A | 120 | Tenant B (C2) |
+| tenant-b-app-01 | A | 120 | 8122 `.21`: Tenant B (C2), Alloy agent, auditd + yara; own token/pool |
 | probe-a-110 | A | 110, `firewall=0` | permanent, **powered off** (`started=false`, `on_boot=false`); started only for drills |
 | edge-gw-b | B | vmbr0 + vmbr90 trunk | as edge-gw-a |
-| obs-core-b | B | 201 only | Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
+| obs-core-b | B | 201 only | 8210 `.10`: Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
 | ca-b | B | 201 | step-ca intermediate B |
 | pbs-b | B | vmbr91 only | PBS on Debian 13 (8220, `.20`), datastore `cloud-ref` (200 GiB disk) |
 | audit-sink-b | B | vmbr91 only | Debian 13 (8221, `.21`), `systemd-journal-remote`: off-host copy of host journals |
@@ -279,7 +279,9 @@ have no order and start after the kit, about 45 s later than before (operator OK
 `unbound`/`chronyd` restart on failure. Re-run `startup` after creating a kit VM.
 
 ### Tokens (PVE)
-- `tofu-tenant@pve!cloud-ref`: `/pool/cloud-ref`, VM storage, tenant VNets; may never attach `vmbr0`.
+- `tofu-tenant@pve!cloud-ref`: tenant A: `/pool/cloud-ref`, VM storage, `vnetta`/`vnetadr`; may never attach `vmbr0`.
+- `tofu-tenant-b@pve!cloud-ref` (Site A, 2026-11-29, operator decision: token + pool per tenant):
+  `/pool/cloud-ref-tenant-b`, storage, `vnettb` only; Tofu provider `site_a_tenant_b`.
 - `tofu-platform@pve!cloud-ref`: edge-gw dual-NIC (`vmbr0` + `vmbr90` trunk) only.
 - probe token: `VM.PowerMgmt` on `probe-a-110` only.
 - Datacenter token policy: expiry required, max 90 d, privsep required. Expiry watch: daily host
@@ -295,8 +297,14 @@ have no order and start after the kit, about 45 s later than before (operator OK
   receiver hardcodes `tenant_id`/`data_class` with rate limits (stock Alloy can't map client-cert CN).
 - C3/C4 primary control: **allowlist** structured JSON fields (`timestamp, level, service,
   event_code, request_id`); free text dropped. Regex redaction is the secondary line.
-- Security events (auditd, yara) go through a **separate pipeline** (Sprint 2: per-tenant
-  receivers + OrgIDs, redaction on `execve` args).
+- Security events (auditd, yara) go through a **separate pipeline**. As built 2026-11-29
+  (`playbooks/obs.yml`): agents ship auditd (execve by auid >= 1000, identity files,
+  `/tmp/canary`) and a 15 s yara scan of `/tmp` over OTLP/gRPC + mTLS (own cert from ca-a) to
+  `43181` (A) / `43182` (B); the gateway drops agent labels, sets `tenant_id`/`data_class`/
+  `stream=security` from the port, unwraps the line, drops hex audit fields, runs
+  `config/scrub/patterns.json`, writes with `sec-tenant-<t>` cert to obs-core-b over `wg0`.
+  Loki (loopback, `auth_enabled`, 31 d) via Nginx (issuer pinned to ca-a, CN → OrgID
+  `security-tenant-<t>`, push only). App-log pipeline (4317x, allowlist): with V-03.
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -311,8 +319,8 @@ Per-country IBAN length table (CH, LI, DE, AT, FR, IT) with word boundaries; dot
 `\b756\.\d{4}\.\d{4}\.\d{2}\b`; undotted AHV only with context keywords (`ahv`, `avs`, `navs`,
 `ssn`, `sozialvers`); PAN by BIN prefix. Negative corpus must pass untouched: `TLS13 HANDSHAKE
 COMPLETE`, UUIDs, 32-char hex request/trace IDs. As built: `config/scrub/patterns.json` (11 RE2
-patterns, one capture group each = what `stage.replace` replaces) and `corpus.json` (34 positive,
-27 negative, published test values only); `lab/verify/regex-corpus-check.sh` runs them through Go
+patterns, one capture group each = what `stage.replace` replaces) and `corpus.json` (36 positive,
+29 negative, published test values only); `lab/verify/regex-corpus-check.sh` runs them through Go
 `regexp` (Alloy's engine) plus three must-fail mutants. Grouped PANs need a separator in every gap
 (UUID-safe); a bare 13-digit number starting with 4 is redacted (Visa 13, accepted). The Alloy
 config gets rendered from the same file with `sec-receivers`.
@@ -339,7 +347,9 @@ from upstream (documented exception). As built 2026-11-29 (Site A, `playbooks/re
 mirror, daily snapshot 03:00 into `staging`, `prod` by promotion
 (`ansible-playbook playbooks/repo.yml -e promote=staging`, weekly), clients flag > 9 days as stale.
 The mirror key is generated on repo-sync-a; its public part lives in the gitignored
-`lab/workstation/repo/`. Site B clients: follow-up.
+`lab/workstation/repo/`. Since sec-receivers also EPEL 10 and Grafana (Alloy, Loki), sorted by
+signing key (pinned fingerprints); obs-core-b uses the mirror over `wg0`; other Site B clients:
+follow-up. Snapshot now: `repo.yml -e sync=true`.
 
 ### Backups and audit
 - pbs-b: per-tenant namespaces, `DatastoreBackup`-only tokens, **one PBS storage definition per
@@ -469,10 +479,15 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/pki.yml` | CAs: verified step-ca/step-cli RPMs pushed (no egress; `disablerepo: *`), key and passwords generated on the CA, CSR signed by the root on the workstation, JWK provisioner, `ca.json` with per-site policy and 7-day cap, `step-ca` on 443. Platform hosts: root trust, host certificate from a one-time token, hourly renewal timer. Idempotent. |
 | `lab/verify/pki-check.sh` | 57 checks with `--drill`: root offline, intermediate constraints, per-site policy refusals, host certificates and renewal, S-02 drill (ca-a down). |
 | `lab/verify/reenroll-check.sh` | 31 checks, `[host]` (default edge-gw-a): renewal threshold, renewal failure logged with hours left, a 5-minute certificate expires (unit fails, crit, CA refuses renewal), `pki.yml` re-enrols it, `-e reenroll=true` re-keys and the old certificate's renewal is refused as revoked. |
-| `config/scrub/` + `lab/verify/regex-corpus-check.sh` | Redaction patterns and corpus as data; 131 checks via `lab/verify/scrub` (Go, stdlib: RE2 + `stage.replace` semantics): compile, one group, coverage, exact positive output, stable re-scrub, negatives unchanged, mutants caught. |
+| `config/scrub/` + `lab/verify/regex-corpus-check.sh` | Redaction patterns and corpus as data; 134 checks via `lab/verify/scrub` (Go, stdlib: RE2 + `stage.replace` semantics): compile, one group, coverage, exact positive output, stable re-scrub, negatives unchanged, mutants caught. |
 | `tofu/repo.tf` | `repo-sync-a` 8113 and `repo-serve-a` 8111 (VLAN 101, platform). Firewalls: sync out 443 anywhere + SSH to serve; serve in 80 from Site A ranges + SSH from gateway and sync. Tenant and ca-a firewalls allow out 80 to `.11`. |
 | `playbooks/vars/site-a.yml` exceptions | `edge_wan_egress` (repo-sync-a 443, masqueraded, counter `repo_sync_wan`), `edge_internal_flows` (VLAN 110/120 → repo-serve-a:80, counters `vlan1x0_to_repo`), `edge_dns_recursive` (repo-sync-a). The only forwarding the gateway does. |
 | `playbooks/repo.yml` | Package list from the clients; repo-sync-a: HTTPS mirrors, tools, mirror key and push key generated there, `cloud-ref-repo sync\|promote\|push\|status`, daily timer; repo-serve-a: push account bound to `cloud-ref-repo-receive` (signature check, atomic swap), nginx from its own snapshot, GET only; clients: mirror as the only repo, both checks, freshness timer. |
+| `tofu/obs.tf`, `tofu/tenant-b.tf` | alloy-gw-a 8110 (`tier-alloy`, receivers in from the tenant VLANs, out 443 to obs-core-b and ca-a), obs-core-b 8210 (40 GiB, in 443 from alloy-gw-a only, out to ca-b and the mirror over `wg0`), tenant-b-app-01 8122 (tenant B's token/pool, `vnettb`). Tenant firewalls allow ca-a:443 and their own receiver port. |
+| `playbooks/vars/site-*.yml` `edge_intersite_flows` | First inter-site forwarding: `alloy_to_obs` (101.10 → 201.10:443), `obs_to_repo` (201.10 → 101.11:80), counted; their far ends are AllowedIPs of the other gateway's `wg0` peer (`bootstrap-edge.yml`, changed in place with `wg set`, never `syncconf`: F-44). Site A tenant flows: `vlan1x0_to_ca`, `vlan1x0_to_sec`. |
+| `playbooks/pki.yml` + `tasks/step-cert.yml` | Play 2 serves every host (edge, CA, app, alloy_gw, obs_core): `host` cert, plus `alloy` cert (group alloy) on tenants and alloy-gw-a, plus `sec-tenant-<t>` write certs on alloy-gw-a (names added to ca-a's policy). One renewal script/timer for every cert in `/etc/cloud-ref/tls/`. |
+| `playbooks/obs.yml` (+ `templates/loki.yaml.j2`, `nginx-obs.conf.j2`, `alloy-gw.alloy.j2`, `alloy-agent.alloy.j2`) | Loki + Nginx on obs-core-b, per-tenant pipelines on alloy-gw-a, auditd/yara/Alloy on the tenants (see Observability). Idempotent. |
+| `lab/verify/sec-receivers-check.sh` (+ `sec-query.py`) | 44 checks: marked events from both tenants under their own OrgID only, gateway labels, IBAN/PAN/AHV/hex redacted and no raw value anywhere, yara and audit canary arrive; proxy: forged OrgID ignored, reads/labels/ready/GET 403, no cert 400, non-pipeline and ca-b certs 403, Loki port closed, ca-b refuses a pipeline name; receivers: own port only, no client cert refused, agent cert accepted, agent limits. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
 | `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
 | `tofu/spike-site-b.tf` | `edge-gw-b` 8201 (platform, `tier-edge`) from template 8290: WAN `vmbr0` on the Site B LAN (`SITE_B_EDGE_WAN_ADDR`, router forwards `SITE_B_WG0_PORT`), trunk `vmbr90` `201;202;210`. WAN NIC firewall: in only the `wg0` port (+ Day-0 SSH from `OPERATOR_LAN_IP` while `edge_b_day0_ssh`); out the LAN gateway, DROP all private ranges, then public (F-25). Site B providers `site_b_tenant`/`site_b_platform` on `10.90.253.2`. The contract carries `wg0_port`/`wg0_endpoint` per edge gateway (additive, schema 1). |
@@ -614,6 +629,18 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   name-constraint criticality). `dnf` with local RPMs still wants repo metadata without
   `disablerepo: "*"` (no egress). Ansible free-form `shell` breaks on an apostrophe in a comment.
 - The PKI working files (`lab/workstation/pki/`: pushed RPMs, CSRs) are gitignored.
+
+**Lab findings (sec-receivers, 2026-11-29):**
+- RFC F-44: `wg syncconf` / `systemctl reload wg-quick@wg0` with our key-less `wg0.conf` removed the
+  interface key and cut `wg0` on both gateways (Ansible hung); recovered by `qm reboot` of each
+  gateway. Never reload wg0; `bootstrap-edge.yml` uses `wg set ... allowed-ips` and checks the key.
+- RFC F-45..F-49: `loki.relabel` drops entries with no labels; the OTLP→Loki line is JSON (unwrap
+  before regex); auditd EXECVE argument gaps and hex fields; `log_group` needs a HUP, `audit-rules`
+  is its own package on EL10; Grafana repo needs `--arch`, new repos need `dnf -y`.
+- yara is in AlmaLinux 10 AppStream (EPEL not needed for it). Alloy's TLS attribute for an OTLP
+  client is `server_name`. An Ansible run on a tenant produces bursts of execve records (by design).
+- The drill's forged push shows the R-04 residual: a pipeline cert writes any labels, but only
+  under its own tenant's OrgID.
 
 **Lab findings (reenroll, 2026-11-29):**
 - RFC F-43: renewing at 2/3 of 7 days left only 56 h of CA-outage tolerance; renewal now

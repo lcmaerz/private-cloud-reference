@@ -12,7 +12,13 @@ variable "state_passphrase" {
 }
 
 variable "site_a_tenant_token" {
-  description = "tofu-tenant@pve!cloud-ref=<secret> for Site A."
+  description = "tofu-tenant@pve!cloud-ref=<secret> for Site A (tenant A)."
+  type        = string
+  sensitive   = true
+}
+
+variable "site_a_tenant_b_token" {
+  description = "tofu-tenant-b@pve!cloud-ref=<secret> for Site A (tenant B)."
   type        = string
   sensitive   = true
 }

@@ -1,0 +1,33 @@
+// Managed by obs.yml (card sec-receivers). Tenant agent: security events only (auditd and the
+// yara scan results) over mTLS to this tenant's own receiver port on alloy-gw-a. Labels set
+// here are dropped at the gateway; tenant and class are decided by the port.
+local.file_match "sec" {
+  path_targets = [
+    {"__path__" = "/var/log/audit/audit.log", "source" = "auditd"},
+    {"__path__" = "/var/log/cloud-ref/yara.log", "source" = "yara"},
+  ]
+}
+
+loki.source.file "sec" {
+  targets    = local.file_match.sec.targets
+  forward_to = [otelcol.receiver.loki.sec.receiver]
+}
+
+otelcol.receiver.loki "sec" {
+  output {
+    logs = [otelcol.exporter.otlp.sec.input]
+  }
+}
+
+otelcol.exporter.otlp "sec" {
+  client {
+    endpoint = "{{ alloy_gw_ip }}:{{ sec_port }}"
+    tls {
+      ca_file              = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      cert_file            = "/etc/cloud-ref/tls/alloy.crt"
+      key_file             = "/etc/cloud-ref/tls/alloy.key"
+      server_name          = "alloy-gw-a.msp.internal"
+      reload_interval      = "1h"
+    }
+  }
+}

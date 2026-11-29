@@ -2,12 +2,17 @@
 #
 #   ansible-playbook playbooks/repo.yml                     build, sync, push, serve, clients
 #   ansible-playbook playbooks/repo.yml -e promote=staging  promote a snapshot to prod (or a date)
+#   ansible-playbook playbooks/repo.yml -e sync=true        snapshot now instead of at 03:00
 #
 # repo-sync-a (internet on tcp/443 only, through edge-gw-a): daily dated snapshot of the
-#   curated package set (everything installed on the Site A clients + repo_extra_packages,
-#   newest versions with dependencies, each RPM checked against the AlmaLinux 10 key) as
-#   repository `almalinux`, plus `extras` with the workstation-verified Smallstep RPMs (not
-#   GPG-signed: their integrity rests on the signed metadata). repomd.xml of each is signed
+#   curated package set (everything installed on the clients + repo_extra_packages, newest
+#   versions with dependencies) from AlmaLinux BaseOS/AppStream, EPEL 10 and Grafana's RPM
+#   repository; each RPM is sorted by the key that signed it into `almalinux`, `epel` or
+#   `grafana` (an RPM signed by anything else fails the snapshot), plus `extras` with the
+#   workstation-verified Smallstep RPMs (not GPG-signed: their integrity rests on the signed
+#   metadata). Upstream keys are pinned by fingerprint below; EPEL's arrives in epel-release,
+#   itself AlmaLinux-signed, Grafana's from rpm.grafana.com (no published fingerprint: checked
+#   against apt.grafana.com and keys.openpgp.org, same key). repomd.xml of each is signed
 #   with the mirror key generated on repo-sync-a. `staging` -> newest snapshot; `prod` moves
 #   only by promotion. Then a one-way push: a tar stream over SSH to repo-serve-a, where the
 #   key may run nothing but the receive script.
@@ -15,14 +20,15 @@
 #   repomd signature with the mirror's public key and only then swaps the tree in. nginx
 #   (installed from its own received snapshot) serves it read-only on :80.
 # Clients (Site A AlmaLinux guests except edge-gw-a and repo-sync-a, which patch from
-#   upstream): the mirror's prod snapshot is their only repository, gpgcheck=1 (AlmaLinux key)
+#   upstream, plus obs-core-b on Site B over wg0): the mirror's prod snapshot is their only repository, gpgcheck=1 (AlmaLinux key)
 #   and repo_gpgcheck=1 (mirror key from Ansible, never from the mirror itself), and a daily
 #   freshness check: signed metadata older than 9 days is logged as stale (withholding or a
 #   forgotten promotion; repo_gpgcheck alone accepts replayed old metadata).
 - name: Package list from the clients
-  # Site A AlmaLinux guests that use the mirror: all but edge-gw-a and repo-sync-a (they
-  # patch from upstream) and the probe (powered off, drills only).
-  hosts: "site_a:!role_edge_gw:!role_repo_sync:!role_probe"
+  # AlmaLinux guests that use the mirror: Site A but edge-gw-a and repo-sync-a (they patch
+  # from upstream) and the probe (powered off, drills only); obs-core-b from Site B over wg0
+  # (inter-site flow obs_to_repo).
+  hosts: "site_a:role_obs_core:!role_edge_gw:!role_repo_sync:!role_probe"
   become: true
   gather_facts: false
   tasks:
@@ -120,7 +126,14 @@
   gather_facts: false
   vars:
     serve_ip: "{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}"
-    repo_extra_packages: [nginx, tar, gnupg2]
+    repo_extra_packages: [nginx, tar, gnupg2, audit, alloy, loki, yara]
+    # Upstream signing keys (fingerprints pinned; checked 2026-11-29). key_id = last 16 hex.
+    upstream_keys:
+      - { repo: almalinux, file: RPM-GPG-KEY-AlmaLinux-10, fpr: EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572 }
+      # Fedora's key page lists the EPEL 10 key with this fingerprint.
+      - { repo: epel, file: RPM-GPG-KEY-EPEL-10, fpr: 7D8D15CBFC4E62688591FB2633D98517E37ED158 }
+      # Same key from rpm.grafana.com, apt.grafana.com and keys.openpgp.org (expires 2027-08-22).
+      - { repo: grafana, file: RPM-GPG-KEY-grafana, fpr: B53AE77BADB630A683046005963FA27710458545 }
     clients_packages: >-
       {{ groups['repo_clients'] | map('extract', hostvars, ['installed', 'stdout_lines']) | flatten | unique | sort }}
     pkgs: "{{ playbook_dir }}/../lab/workstation/pki/pkgs"
@@ -149,6 +162,67 @@
         state: directory
         mode: "0750"
       loop: [/etc/cloud-ref-repo, /var/lib/cloud-ref-repo, /srv/repo, /srv/repo/snapshots, /srv/repo/extras-in]
+
+    - name: EPEL repository definition (epel-release is AlmaLinux-signed, from AlmaLinux extras)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+
+    - name: EPEL off by default (used only by the sync, explicitly), HTTPS mirrors only
+      ansible.builtin.shell: |
+        set -eu
+        f=/etc/yum.repos.d/epel.repo; c=0
+        cp "$f" "$f.cr"
+        sed -i -E '/^\[epel\]/,/^\[/{s/^enabled=1/enabled=0/}' "$f.cr"
+        sed -i -E 's|^(metalink=https://mirrors.fedoraproject.org/metalink\?[^&]*&arch=\$basearch)$|\1\&protocol=https|' "$f.cr"
+        cmp -s "$f" "$f.cr" || { mv "$f.cr" "$f"; c=1; }
+        rm -f "$f.cr"; echo $c
+      register: epelrepo
+      changed_when: epelrepo.stdout | trim == '1'
+
+    - name: Grafana signing key (fetched over HTTPS, kept only if its fingerprint is the pinned one)
+      ansible.builtin.shell: |
+        set -eu
+        k=/etc/pki/rpm-gpg/RPM-GPG-KEY-grafana; t=$(mktemp)
+        if [ ! -s "$k" ]; then curl -fsS -m 30 -o "$t" https://rpm.grafana.com/gpg.key; else cp "$k" "$t"; fi
+        f=$(gpg --batch --show-keys --with-colons "$t" 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')
+        [ "$f" = "B53AE77BADB630A683046005963FA27710458545" ] || { echo "Grafana key fingerprint $f is not the pinned one" >&2; rm -f "$t"; exit 1; }
+        if [ ! -s "$k" ]; then install -m 0644 "$t" "$k"; echo new; fi
+        rm -f "$t"
+      register: gkey
+      changed_when: "'new' in gkey.stdout"
+
+    - name: Grafana repository (off by default; used only by the sync)
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/grafana.repo
+        mode: "0644"
+        content: |
+          # Managed by repo.yml: Grafana's RPM repository (alloy, loki), for the mirror sync only.
+          [grafana]
+          name=Grafana
+          baseurl=https://rpm.grafana.com
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-grafana
+          enabled=0
+
+    - name: Upstream keys are the pinned ones and imported for the signature check
+      ansible.builtin.shell: |
+        set -eu
+        {% for k in upstream_keys %}
+        f=$(gpg --batch --show-keys --with-colons /etc/pki/rpm-gpg/{{ k.file }} 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')
+        [ "$f" = "{{ k.fpr }}" ] || { echo "{{ k.file }}: fingerprint $f, pinned {{ k.fpr }}" >&2; exit 1; }
+        rpm -q gpg-pubkey-{{ k.fpr[-8:] | lower }} >/dev/null 2>&1 || rpm --import /etc/pki/rpm-gpg/{{ k.file }}
+        {% endfor %}
+        printf '%s\n' {% for k in upstream_keys %}"{{ k.fpr[-16:] | lower }} {{ k.repo }}" {% endfor %} > /etc/cloud-ref-repo/keys.txt
+      changed_when: false
+
+    - name: Upstream keys to the workstation (clients get them from Ansible, never from the mirror)
+      ansible.builtin.fetch:
+        src: "/etc/pki/rpm-gpg/{{ item.file }}"
+        dest: "{{ playbook_dir }}/../lab/workstation/repo/{{ item.file }}"
+        flat: true
+      loop: "{{ upstream_keys | rejectattr('repo', 'eq', 'almalinux') | list }}"
 
     - name: Mirror signing key, generated here (RSA 3072, 2 years)
       ansible.builtin.shell: |
@@ -217,26 +291,40 @@
           set -euo pipefail
           export GNUPGHOME=/var/lib/cloud-ref-repo/gnupg
           R=/srv/repo; S=$R/snapshots; KEEP=14
+          # Signed upstream repositories (snapshot directory = key in keys.txt) and their dnf repos.
+          SIGNED="almalinux epel grafana"
+          UP="--repo baseos --repo appstream --repo crb --repo epel --repo grafana"   # EPEL builds may need CRB (AlmaLinux-signed)
           sign() { rm -f "$1/repodata/repomd.xml.asc"; gpg --batch --quiet --armor --detach-sign -o "$1/repodata/repomd.xml.asc" "$1/repodata/repomd.xml"; }
           case "${1:-}" in
             sync)
-              d=$(date -u +%F); t=$S/$d.tmp; rm -rf "$t"; mkdir -p "$t/almalinux/Packages" "$t/extras/Packages"
+              d=$(date -u +%F); t=$S/$d.tmp; rm -rf "$t"; mkdir -p "$t/pool" "$t/extras/Packages"
+              for r in $SIGNED; do mkdir -p "$t/$r/Packages"; done
               prev=$(ls -1d $S/????-??-?? 2>/dev/null | tail -1 || true)
               # Start from the previous snapshot (hard links), then fetch what is new.
-              [ -n "$prev" ] && cp -al "$prev/almalinux/Packages/." "$t/almalinux/Packages/" 2>/dev/null || true
-              # Only names BaseOS/AppStream carry (the Smallstep RPMs and local packages are not).
-              avail=$(dnf -q repoquery --available --repo baseos --repo appstream --qf '%{name}\n' \
+              for r in $SIGNED; do [ -n "$prev" ] && cp -al "$prev/$r/Packages/." "$t/pool/" 2>/dev/null || true; done
+              # Only names the upstreams carry (the Smallstep RPMs and local packages are not).
+              # -y: dnf imports the repositories' metadata keys from the pinned files above.
+              avail=$(dnf -y -q repoquery --available $UP --qf '%{name}\n' \
                 $(cat /etc/cloud-ref-repo/packages.txt) 2>/dev/null | sort -u)
-              dnf -q download --resolve --alldeps --repo baseos --repo appstream \
-                --destdir "$t/almalinux/Packages" $avail >/dev/null
+              [ -n "$avail" ] || { echo "no package names resolved upstream" >&2; rm -rf "$t"; exit 1; }
+              # --arch: Grafana's repository carries every architecture in one tree.
+              dnf -y -q download --resolve --alldeps --arch x86_64 --arch noarch $UP --destdir "$t/pool" $avail >/dev/null
               # Newest version per package only.
-              dnf -q repomanage --old --keep 1 "$t/almalinux/Packages" 2>/dev/null | xargs -r rm -f
-              # Every package must carry a valid AlmaLinux 10 signature.
-              bad=$(rpmkeys --checksig "$t"/almalinux/Packages/*.rpm 2>&1 | grep -vc ': digests signatures OK$' || true)
-              [ "$bad" = 0 ] || { echo "$bad package(s) without a valid AlmaLinux signature" >&2; rm -rf "$t"; exit 1; }
+              dnf -q repomanage --old --keep 1 "$t/pool" 2>/dev/null | xargs -r rm -f
+              # Every package must carry a valid signature, and it decides the repository:
+              # an RPM signed by any key but the three pinned ones fails the snapshot.
+              bad=$(rpmkeys --checksig "$t"/pool/*.rpm 2>&1 | grep -vc ': digests signatures OK$' || true)
+              [ "$bad" = 0 ] || { echo "$bad package(s) without a valid signature" >&2; rm -rf "$t"; exit 1; }
+              for f in "$t"/pool/*.rpm; do
+                kid=$(rpm -qp --qf '%{RSAHEADER:pgpsig}' "$f" 2>/dev/null | sed -n 's/.*Key ID \([0-9a-f]*\).*/\1/p')
+                r=$(awk -v k="$kid" '$1 == k {print $2}' /etc/cloud-ref-repo/keys.txt)
+                [ -n "$r" ] || { echo "$(basename "$f"): signed by unknown key ${kid:-none}" >&2; rm -rf "$t"; exit 1; }
+                mv "$f" "$t/$r/Packages/"
+              done
+              rmdir "$t/pool"
               cp -a /srv/repo/extras-in/*.rpm "$t/extras/Packages/"
               rev=$(date -u +%s)
-              for r in almalinux extras; do createrepo_c -q --revision "$rev" "$t/$r"; sign "$t/$r"; done
+              for r in $SIGNED extras; do createrepo_c -q --revision "$rev" "$t/$r"; sign "$t/$r"; done
               echo "$d $rev" > "$t/SNAPSHOT"
               rm -rf "$S/$d"; mv "$t" "$S/$d"
               ln -sfn "snapshots/$d" "$R/staging"
@@ -244,8 +332,9 @@
               # Retention: the newest $KEEP snapshots, and whatever prod points at.
               p=$(readlink "$R/prod")
               ls -1d $S/????-??-?? | head -n -$KEEP | while read -r o; do [ "snapshots/$(basename "$o")" = "$p" ] || rm -rf "$o"; done
-              logger -t cloud-ref-repo "snapshot $d: $(ls "$S/$d/almalinux/Packages" | wc -l) packages, staging -> $d"
-              echo "snapshot $d ($(ls "$S/$d/almalinux/Packages" | wc -l) packages); staging -> $d; prod -> $(readlink "$R/prod")" ;;
+              n=$(ls "$S/$d"/*/Packages | grep -c '\.rpm$')
+              logger -t cloud-ref-repo "snapshot $d: $n packages ($(for r in $SIGNED extras; do printf '%s %s ' "$r" "$(ls "$S/$d/$r/Packages" | wc -l)"; done)), staging -> $d"
+              echo "snapshot $d ($n packages); staging -> $d; prod -> $(readlink "$R/prod")" ;;
             promote)
               tgt=${2:?promote <YYYY-MM-DD|staging>}
               [ "$tgt" = staging ] && tgt=$(basename "$(readlink "$R/staging")")
@@ -295,10 +384,12 @@
         state: started
         daemon_reload: "{{ syncunits.changed }}"
 
-    - name: First snapshot (only if none exists yet)
+    - name: Snapshot now (the first time, or with -e sync=true)
       ansible.builtin.shell: |
         set -eu
+        {% if not (sync | default(false) | bool) %}
         ls -d /srv/repo/snapshots/????-??-?? >/dev/null 2>&1 && exit 0
+        {% endif %}
         /usr/local/sbin/cloud-ref-repo sync
       register: first
       changed_when: "'snapshot' in first.stdout"
@@ -387,11 +478,12 @@
   vars:
     mirror: "http://{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}/prod"
   tasks:
-    - name: Mirror key
+    - name: Mirror key and upstream keys (from Ansible, never from the mirror)
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror"
-        dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+        src: "{{ playbook_dir }}/../lab/workstation/repo/{{ item }}"
+        dest: "/etc/pki/rpm-gpg/{{ item }}"
         mode: "0644"
+      loop: [RPM-GPG-KEY-cloud-ref-mirror, RPM-GPG-KEY-EPEL-10, RPM-GPG-KEY-grafana]
 
     - name: The mirror is the only repository
       ansible.builtin.copy:
@@ -405,6 +497,22 @@
           gpgcheck=1
           repo_gpgcheck=1
           gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          enabled=1
+
+          [cloud-ref-epel]
+          name=cloud-ref mirror: EPEL 10 (curated)
+          baseurl={{ mirror }}/epel/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-10 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          enabled=1
+
+          [cloud-ref-grafana]
+          name=cloud-ref mirror: Grafana (curated)
+          baseurl={{ mirror }}/grafana/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-grafana file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
           enabled=1
 
           # Smallstep RPMs are not GPG-signed: their integrity rests on the signed metadata.
@@ -440,7 +548,7 @@
           max=${CLOUD_REF_REPO_MAX_AGE:-$((9 * 86400))}; now=$(date +%s); rc=0
           tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
           gpg --batch --yes --dearmor -o "$tmp/k" /etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
-          for r in almalinux extras; do
+          for r in almalinux epel grafana extras; do
             u="{{ mirror }}/$r/repodata/repomd.xml"
             if ! curl -fsS -m 15 -o "$tmp/m" "$u" || ! curl -fsS -m 15 -o "$tmp/m.asc" "$u.asc" || ! gpgv --keyring "$tmp/k" "$tmp/m.asc" "$tmp/m" 2>/dev/null; then
               echo "repo=$r state=unverifiable"; logger -t cloud-ref-repo-freshness -p user.warning "mirror $r: metadata missing or not signed by the mirror key"; rc=1; continue

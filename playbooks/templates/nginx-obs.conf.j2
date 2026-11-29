@@ -1,0 +1,45 @@
+# Managed by obs.yml (card sec-receivers, R-04). obs-core-b's only listener: mTLS, push only.
+# The client certificate decides the Loki OrgID; a header sent by the client never does.
+# Issuer pinning: write certificates must come from ca-a's intermediate (alloy-gw-a is on Site A).
+
+map $ssl_client_s_dn $cr_orgid {
+    default "";
+{% for p in obs_pipelines %}
+    "CN={{ p.cn }}" "{{ p.orgid }}";
+{% endfor %}
+}
+
+map $ssl_client_i_dn $cr_issuer_ok {
+    default 0;
+    "CN=cloud-ref Intermediate CA A" 1;
+}
+
+server {
+    listen {{ cloud_ref.address }}:443 ssl;
+    http2 on;
+    server_name obs-core-b.msp.internal {{ cloud_ref.address }};
+
+    ssl_certificate     /etc/cloud-ref/tls/host.crt;
+    ssl_certificate_key /etc/cloud-ref/tls/host.key;
+    ssl_protocols       TLSv1.3;
+    ssl_client_certificate /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt;
+    ssl_verify_client   on;
+    ssl_verify_depth    2;
+
+    client_max_body_size 8m;
+    access_log /var/log/nginx/obs-access.log;
+
+    location = /loki/api/v1/push {
+        if ($cr_issuer_ok = 0) { return 403; }
+        if ($cr_orgid = "") { return 403; }
+        limit_except POST { deny all; }
+        proxy_set_header X-Scope-OrgID $cr_orgid;
+        proxy_set_header Authorization "";
+        proxy_pass http://127.0.0.1:3100;
+    }
+
+    # Everything else (queries, labels, admin endpoints): no reads through the proxy.
+    location / {
+        return 403;
+    }
+}

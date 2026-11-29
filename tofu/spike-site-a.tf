@@ -10,10 +10,12 @@ locals {
   site_a_vmid_range    = [8100, 8199]
   site_a_vmids = {
     edge_gw_a       = 8101
+    alloy_gw_a      = 8110
     ca_a            = 8112
     repo_serve_a    = 8111
     repo_sync_a     = 8113
     tenant_a_app_01 = 8121
+    tenant_b_app_01 = 8122
     probe_a_110     = 8150
   }
 
@@ -256,6 +258,8 @@ module "tenant_a_app_01_firewall" {
     { type = "out", proto = "tcp", dport = "53", dest = local.tenant_a.gateway, comment = "DNS on edge-gw-a" },
     { type = "out", proto = "udp", dport = "123", dest = local.tenant_a.gateway, comment = "NTP on edge-gw-a" },
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (via edge-gw-a)" },
+    { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a: client certificate (via edge-gw-a)" },
+    { type = "out", proto = "tcp", dport = tostring(local.sec_ports.a.port), dest = local.alloy_gw_a.ip, comment = "security receiver tenant A on alloy-gw-a" },
   ]
 }
 

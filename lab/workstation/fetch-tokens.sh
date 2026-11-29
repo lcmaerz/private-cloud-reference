@@ -49,7 +49,9 @@ token_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target]
 failed = False
 
-for user in ("tofu-tenant@pve", "tofu-platform@pve", "tofu-probe@pve"):
+# Tenant B exists on Site A only.
+users = ["tofu-tenant@pve"] + (["tofu-tenant-b@pve"] if site == "site-a" else []) + ["tofu-platform@pve", "tofu-probe@pve"]
+for user in users:
     full = user + "!cloud-ref"
     account = site + "/" + full
     remote = "/root/cloud-ref/tokens/" + full + ".secret"

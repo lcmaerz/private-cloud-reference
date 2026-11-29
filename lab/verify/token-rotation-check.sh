@@ -41,7 +41,7 @@ python3 -I - "$site" "$api" "$target" "$sudo" "$repo" "$out" "$ts" <<'PY'
 import hashlib, json, subprocess, sys, time
 
 site, api, target, sudo, repo, out, ts = sys.argv[1:8]
-users = ["tofu-tenant@pve", "tofu-platform@pve", "tofu-probe@pve"]
+users = ["tofu-tenant@pve"] + (["tofu-tenant-b@pve"] if site == "site-a" else []) + ["tofu-platform@pve", "tofu-probe@pve"]
 checks = []
 def record(name, expected, actual):
     ok = str(expected) == str(actual)

@@ -437,10 +437,12 @@ stage_firewall_confirm() {
 
 # --- tokens: token policy, pools, roles, users, tokens, ACLs (INV-02) ------------------
 # Guest provisioning only: privsep tokens with an expiry, HTTPS API only, no Sys.* and no
-# host SSH. Three pools keep the blast radius apart:
-#   cloud-ref            tenant VMs        (tofu-tenant)
-#   cloud-ref-platform   edge-gw, probe    (tofu-platform)
-#   cloud-ref-templates  clone sources     (both: clone + audit only)
+# host SSH. One pool per token keeps the blast radius apart (INV-02):
+#   cloud-ref            tenant A VMs      (tofu-tenant)
+#   cloud-ref-tenant-b   tenant B VMs      (tofu-tenant-b, Site A only: tenant B has no DR site)
+#   cloud-ref-platform   platform VMs      (tofu-platform)
+#   cloud-ref-templates  clone sources     (all: clone + audit only)
+# A tenant token reaches its own tenant's VMs and VNet only.
 # VNet ACLs are granted by the sdn stage once the VNets exist.
 # Secrets are written only to /root/cloud-ref/tokens/ (0600) for
 # lab/workstation/fetch-tokens.sh, never printed.
@@ -481,7 +483,11 @@ for t in json.load(sys.stdin):
 else:
     print("missing")' "$TOKEN_ID"
 }
-KIT_TOKEN_USERS="tofu-tenant@pve tofu-platform@pve tofu-probe@pve"
+# Per site: tenant B exists on Site A only.
+case "$(site_name)" in
+  site-a) KIT_TOKEN_USERS="tofu-tenant@pve tofu-tenant-b@pve tofu-platform@pve tofu-probe@pve" ;;
+  *) KIT_TOKEN_USERS="tofu-tenant@pve tofu-platform@pve tofu-probe@pve" ;;
+esac
 # pveum's JSON (add or modify --regenerate) on stdin -> the secret in a 0600 file for
 # fetch-tokens.sh: never in argv, never printed.
 store_secret() { # userid
@@ -596,7 +602,8 @@ stage_tokens() {
   pvesh set /cluster/options --token-policy \
     "require-expiry=1,max-lifetime=$(( TOKEN_MAX_DAYS * 86400 )),require-privilege-separation=1"
 
-  ensure_pool cloud-ref "cloud-ref: tenant VMs (tofu-tenant)"
+  ensure_pool cloud-ref "cloud-ref: tenant A VMs (tofu-tenant)"
+  [[ "$site" == site-a ]] && ensure_pool cloud-ref-tenant-b "cloud-ref: tenant B VMs (tofu-tenant-b)"
   ensure_pool cloud-ref-platform "cloud-ref: edge gateways and probe (tofu-platform)"
   ensure_pool cloud-ref-templates "cloud-ref: clone sources"
 
@@ -607,18 +614,26 @@ stage_tokens() {
   ensure_role CloudRefClone "VM.Clone,VM.Audit"
   ensure_role CloudRefProbe "VM.PowerMgmt,VM.Audit"
 
-  ensure_user tofu-tenant@pve "cloud-ref: OpenTofu, tenant VMs"
+  ensure_user tofu-tenant@pve "cloud-ref: OpenTofu, tenant A VMs"
+  [[ "$site" == site-a ]] && ensure_user tofu-tenant-b@pve "cloud-ref: OpenTofu, tenant B VMs"
   ensure_user tofu-platform@pve "cloud-ref: OpenTofu, edge gateways and probe"
   ensure_user tofu-probe@pve "cloud-ref: drill power control for the probe VM"
 
   # Tokens before ACLs: --tokens needs the token to exist.
-  ensure_token tofu-tenant@pve "cloud-ref tenant provisioning"
+  ensure_token tofu-tenant@pve "cloud-ref tenant A provisioning"
+  [[ "$site" == site-a ]] && ensure_token tofu-tenant-b@pve "cloud-ref tenant B provisioning"
   ensure_token tofu-platform@pve "cloud-ref platform provisioning"
   ensure_token tofu-probe@pve "cloud-ref probe power control"
 
   grant /pool/cloud-ref CloudRefVM tofu-tenant@pve
   grant /pool/cloud-ref-templates CloudRefClone tofu-tenant@pve
   grant "/storage/$VM_STORAGE" CloudRefStorage tofu-tenant@pve
+
+  if [[ "$site" == site-a ]]; then
+    grant /pool/cloud-ref-tenant-b CloudRefVM tofu-tenant-b@pve
+    grant /pool/cloud-ref-templates CloudRefClone tofu-tenant-b@pve
+    grant "/storage/$VM_STORAGE" CloudRefStorage tofu-tenant-b@pve
+  fi
 
   grant /pool/cloud-ref-platform CloudRefVM tofu-platform@pve
   grant /pool/cloud-ref-templates CloudRefClone tofu-platform@pve
@@ -630,7 +645,7 @@ stage_tokens() {
   # Actual state: policy, token flags, and no Sys.* in any token's effective permissions.
   grep -q '^token-policy:.*require-expiry=1' /etc/pve/datacenter.cfg || die "token policy not in datacenter.cfg"
   local u state
-  for u in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
+  for u in $KIT_TOKEN_USERS; do
     state=$(token_state "$u")
     [[ "$state" != "missing" && "${state#* }" == "1" && "${state% *}" -gt 0 ]] \
       || die "$u!$TOKEN_ID is not a privsep token with an expiry ($state)"
@@ -645,7 +660,7 @@ stage_tokens() {
   local pending
   pending=$(find "$TOKEN_DIR" -maxdepth 1 -type f -name '*.secret' 2>/dev/null | wc -l)
   cat <<NEXT
-[OK] tokens stage done on $(hostname -s) ($site): policy, 3 pools, 5 roles, 3 users, 3 tokens, ACLs
+[OK] tokens stage done on $(hostname -s) ($site): policy, pools, 5 roles, users and tokens $KIT_TOKEN_USERS, ACLs
      VM storage $VM_STORAGE, probe VMID $PROBE_VMID. VNet ACLs come with the sdn stage.
 
 $pending secret(s) waiting on the host. From the workstation:
@@ -1343,18 +1358,19 @@ NEXT
 # presence on guest networks. The VLAN zone puts one VNet per tenant VLAN on it (third
 # octet = VLAN ID). PVE 9.3 pools hold only VMs and storage, so the tenant boundary on
 # networks is the ACL on /sdn/zones/<zone>/<vnet>, granted here once the VNets exist.
-# Site A spike: vnetta (110, tenant A) gets the tenant ACL; vnettb (120, tenant B) stays
-# without one so Test 1 can prove the 403.
+# Each tenant VNet carries an ACL for its own tenant's token only: vnetta (110) and vnetadr
+# (210) for tofu-tenant, vnettb (120) for tofu-tenant-b. Test 1 proves each tenant token gets
+# 403 on the other tenant's VNet.
 
 SDN_ZONE="cloudref"
 GUEST_BRIDGE="vmbr90"
 NET_IF_FILE="/etc/network/interfaces"
 NET_MARKER="#cloud-ref: guest trunk (sdn stage). No physical port, no host IP, IPv6 off."
 
-sdn_vnets() { # site -> "vnet:tag:alias:tenant-acl(1|0)" lines
+sdn_vnets() { # site -> "vnet:tag:alias:token user with SDN.Use" lines
   case "$1" in
-    site-a) printf '%s\n' "vnetta:110:tenant-a (C3):1" "vnettb:120:tenant-b (C2), no ACL in the spike:0" ;;
-    site-b) printf '%s\n' "vnetadr:210:tenant-a DR (C3):1" ;;
+    site-a) printf '%s\n' "vnetta:110:tenant-a (C3):tofu-tenant@pve" "vnettb:120:tenant-b (C2):tofu-tenant-b@pve" ;;
+    site-b) printf '%s\n' "vnetadr:210:tenant-a DR (C3):tofu-tenant@pve" ;;
   esac
 }
 
@@ -1483,7 +1499,7 @@ stage_sdn() {
   site=$(site_name)
   [[ "$site" == site-a || "$site" == site-b ]] || die "WG_OOB_ADDR must identify the site (10.90.253.1 or .2)"
   node=$(hostname -s)
-  for u in tofu-tenant@pve tofu-platform@pve; do
+  for u in $KIT_TOKEN_USERS; do
     [[ "$(token_state "$u")" != "missing" ]] || die "$u!$TOKEN_ID not found: run the tokens stage first"
   done
 
@@ -1530,7 +1546,7 @@ for v in json.load(sys.stdin):
 
   # ACLs: VNets exist now.
   while IFS=: read -r vnet tag alias acl; do
-    [[ "$acl" == "1" ]] && grant "/sdn/zones/$SDN_ZONE/$vnet" CloudRefNet tofu-tenant@pve
+    grant "/sdn/zones/$SDN_ZONE/$vnet" CloudRefNet "$acl"
   done < <(sdn_vnets "$site")
   grant "/sdn/zones/localnetwork/$GUEST_BRIDGE" CloudRefNet tofu-platform@pve
 
@@ -1558,7 +1574,7 @@ for v in json.load(sys.stdin):
 [OK] sdn stage done on $node ($site): $GUEST_BRIDGE (VLAN-aware, no port, no address, IPv6 off),
      zone $SDN_ZONE, VNets $(sdn_vnets "$site" | cut -d: -f1,2 | tr '\n' ' ')
      host not a router on guest networks: no address, IPv6 off, IPv4 forwarding off ($GUEST_SYSCTL)
-     tenant ACL on: $(sdn_vnets "$site" | awk -F: '$4==1{print $1}' | tr '\n' ' ')
+     tenant ACLs: $(sdn_vnets "$site" | awk -F: '{print $1 "=" $4}' | tr '\n' ' ')
      platform ACL on: localnetwork/$GUEST_BRIDGE
 
 Check from the workstation: lab/verify/sdn-check.sh $site

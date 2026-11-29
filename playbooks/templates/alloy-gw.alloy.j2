@@ -1,0 +1,97 @@
+// Managed by obs.yml (card sec-receivers). alloy-gw-a: one security pipeline per tenant.
+// Receiver port per tenant (edge-gw-a pins each tenant VLAN to its own port, and the
+// hypervisor firewall admits only that VLAN): what arrives on a port is that tenant's, so the
+// labels are set here and never taken from the agent. Each pipeline writes with its own
+// client certificate; obs-core-b maps the certificate to the tenant's Loki OrgID.
+// Redaction (second line of defence after the agent's field selection): hex-encoded audit
+// fields are dropped whole (a regex cannot see inside them), then config/scrub/patterns.json.
+{% for p in gw_pipelines %}
+
+// --- tenant {{ p.tenant }} ({{ p.data_class }}): port {{ p.port }} -> {{ p.orgid }} ---------------------------
+otelcol.receiver.otlp "sec_{{ p.tenant }}" {
+  grpc {
+    endpoint = "{{ cloud_ref.address }}:{{ p.port }}"
+    tls {
+      cert_file       = "/etc/cloud-ref/tls/alloy.crt"
+      key_file        = "/etc/cloud-ref/tls/alloy.key"
+      client_ca_file  = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      reload_interval = "1h"
+    }
+  }
+  output {
+    logs = [otelcol.exporter.loki.sec_{{ p.tenant }}.input]
+  }
+}
+
+otelcol.exporter.loki "sec_{{ p.tenant }}" {
+  forward_to = [loki.relabel.sec_{{ p.tenant }}.receiver]
+}
+
+// Nothing the agent labelled survives: tenant and class come from the port. (Set first, then
+// keep only these: an entry whose label set becomes empty is dropped by loki.relabel.)
+loki.relabel "sec_{{ p.tenant }}" {
+  rule {
+    action       = "replace"
+    target_label = "tenant_id"
+    replacement  = "{{ p.tenant }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "data_class"
+    replacement  = "{{ p.data_class }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "stream"
+    replacement  = "security"
+  }
+  rule {
+    action = "labelkeep"
+    regex  = "tenant_id|data_class|stream"
+  }
+  forward_to = [loki.process.sec_{{ p.tenant }}.receiver]
+}
+
+loki.process "sec_{{ p.tenant }}" {
+  // Per-tenant flood guard: an Ansible run on a tenant VM produces bursts of execve records.
+  stage.limit {
+    rate  = 1000
+    burst = 10000
+    drop  = true
+  }
+  // The OTLP->Loki conversion wraps the line as JSON ({"body": ...}): unwrap it, so Loki
+  // stores the raw line and the patterns see the same text the corpus tests.
+  stage.json {
+    expressions = { body = "body" }
+  }
+  stage.output {
+    source = "body"
+  }
+  // auditd writes arguments and proctitle as hex when they hold spaces or special characters.
+  stage.replace {
+    expression = `\b(?:a\d+|proctitle|cmd)=([0-9A-F]{8,})\b`
+    replace    = "[REDACTED:hex]"
+  }
+{% for r in scrub_patterns %}
+  // {{ r.name }} ({{ r.class }})
+  stage.replace {
+    expression = `{{ r.expression }}`
+    replace    = "{{ r.replace }}"
+  }
+{% endfor %}
+  forward_to = [loki.write.sec_{{ p.tenant }}.receiver]
+}
+
+loki.write "sec_{{ p.tenant }}" {
+  endpoint {
+    url = "https://{{ obs_core_ip }}/loki/api/v1/push"
+    tls_config {
+      ca_file     = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      cert_file   = "/etc/cloud-ref/tls/sec-tenant-{{ p.tenant }}.crt"
+      key_file    = "/etc/cloud-ref/tls/sec-tenant-{{ p.tenant }}.key"
+      server_name = "obs-core-b.msp.internal"
+    }
+  }
+  external_labels = {}
+}
+{% endfor %}

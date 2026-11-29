@@ -1,6 +1,11 @@
 # Site B VLANs on edge-gw-b's trunk (eth1). IPAM: third octet = VLAN ID, gateway .1.
-# role: platform | tenant | dmz. No VLAN gets any forwarding yet (INV-05). 202 (DMZ) is on
+# role: platform | tenant | dmz. Forwarding only for the inter-site flows below (INV-05). 202 (DMZ) is on
 # the trunk but not configured until v0.2.
 edge_vlans:
   - { id: 201, role: platform, name: platform }
   - { id: 210, role: tenant, name: tenant-a-dr, tenant: a }
+
+# Inter-site flows over wg0 (card sec-receivers), mirrored from vars/site-a.yml.
+edge_intersite_flows:
+  - { name: alloy_to_obs, dir: in, vlan: 201, src: 10.90.101.10, dst: 10.90.201.10, proto: tcp, port: 443 }
+  - { name: obs_to_repo, dir: out, vlan: 201, src: 10.90.201.10, dst: 10.90.101.11, proto: tcp, port: 80 }

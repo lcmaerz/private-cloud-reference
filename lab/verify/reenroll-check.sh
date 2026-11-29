@@ -61,7 +61,7 @@ unit_run() { # host -> unit result + log lines since the run
 systemctl start cloud-ref-cert-renew.service >/dev/null 2>&1; echo rc=\$?
 sleep 1
 echo crit=\$(journalctl -q -t cloud-ref-cert -p crit --since \"\$since\" | grep -c 're-enrol from the workstation')
-echo renewed=\$(journalctl -q -t cloud-ref-cert --since \"\$since\" | grep -c 'host certificate renewed')"
+echo renewed=\$(journalctl -q -t cloud-ref-cert --since \"\$since\" | grep -c 'certificate host renewed')"
 }
 
 echo "==> re-enrolment drill on $h (site CA $ca)"

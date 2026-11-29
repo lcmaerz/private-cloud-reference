@@ -87,6 +87,33 @@ locals {
         jump       = proxmox_virtual_environment_vm.edge_gw_a.name
         vm_id      = proxmox_virtual_environment_vm.tenant_a_app_01.vm_id
       }
+      (proxmox_virtual_environment_vm.tenant_b_app_01.name) = {
+        site       = "a"
+        role       = "app"
+        tenant     = "b"
+        data_class = "c2"
+        address    = local.tenant_b.ip
+        jump       = proxmox_virtual_environment_vm.edge_gw_a.name
+        vm_id      = proxmox_virtual_environment_vm.tenant_b_app_01.vm_id
+      }
+      (proxmox_virtual_environment_vm.alloy_gw_a.name) = {
+        site       = "a"
+        role       = "alloy_gw"
+        tenant     = null
+        data_class = null
+        address    = local.alloy_gw_a.ip
+        jump       = proxmox_virtual_environment_vm.edge_gw_a.name
+        vm_id      = proxmox_virtual_environment_vm.alloy_gw_a.vm_id
+      }
+      (proxmox_virtual_environment_vm.obs_core_b.name) = {
+        site       = "b"
+        role       = "obs_core"
+        tenant     = null
+        data_class = null
+        address    = local.obs_core_b.ip
+        jump       = proxmox_virtual_environment_vm.edge_gw_b.name
+        vm_id      = proxmox_virtual_environment_vm.obs_core_b.vm_id
+      }
       (proxmox_virtual_environment_vm.probe_a_110.name) = {
         site       = "a"
         role       = "probe"

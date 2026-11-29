@@ -82,7 +82,9 @@ record host.no_nic no "$(val nic)"
 record host.in_templates_pool yes "$(val pool)"
 
 cfg="/nodes/$node/qemu/$vmid/config"
-for user in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
+users="tofu-tenant@pve tofu-platform@pve tofu-probe@pve"
+[ "$site" = site-a ] && users="tofu-tenant@pve tofu-tenant-b@pve tofu-platform@pve tofu-probe@pve"
+for user in $users; do
   short=${user%@pve}
   short=${short#tofu-}
   if ! use_token "$user"; then

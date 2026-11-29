@@ -17,7 +17,7 @@ table inet msp-edge {
   # Named counters for the drills (Test 2 step 6: the gateway layer must count the drops).
   counter input_drop {}
   counter forward_drop {}
-{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) %}
+{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) + (edge_intersite_flows | default([])) %}
   counter {{ f.name }} {}
 {% endfor %}
 {% for v in edge_vlans %}
@@ -35,7 +35,7 @@ table inet msp-edge {
     # Plane 2 transport and management: SSH only from the operator, only over wg0.
     iifname $WAN udp dport {{ wg0_port }} accept
     iifname "wg0" ip saddr $OPERATOR tcp dport 22 accept
-    # Plane 3: the other edge gateways, liveness only (nothing is forwarded between sites yet).
+    # Plane 3: the other edge gateways, liveness only (inter-site flows are forwarded, below).
 {% for h in groups['role_edge_gw'] | default([]) if h != inventory_hostname %}
     iifname "wg0" ip saddr {{ hostvars[h].cloud_ref.address }} icmp type echo-request limit rate 10/second accept
 {% endfor %}
@@ -64,6 +64,14 @@ table inet msp-edge {
 {% endfor %}
 {% for f in edge_internal_flows | default([]) %}
     iifname "{{ trunk_if }}.{{ f.from_vlan }}" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.to_vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+{% endfor %}
+    # Inter-site flows over wg0 (Plane 3), one host pair and port each, counted.
+{% for f in edge_intersite_flows | default([]) %}
+{%   if f.dir == 'out' %}
+    iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname "wg0" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+{%   else %}
+    iifname "wg0" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+{%   endif %}
 {% endfor %}
     # Zero direct workload egress (INV-05): every other path is counted and dropped.
 {% for v in edge_vlans %}

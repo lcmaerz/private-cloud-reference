@@ -105,6 +105,7 @@ module "repo_serve_a_firewall" {
   addresses = [local.repo_vms.serve.ip]
   rules = [
     { type = "in", proto = "tcp", dport = "80", source = "10.90.96.0/19", comment = "package mirror for the Site A VLANs" },
+    { type = "in", proto = "tcp", dport = "80", source = "10.90.201.10", comment = "package mirror for obs-core-b (Site B, over wg0)" },
     { type = "in", proto = "tcp", dport = "22", source = "10.90.101.1", comment = "SSH via edge-gw-a (Ansible jump)" },
     { type = "in", proto = "tcp", dport = "22", source = local.repo_vms.sync.ip, comment = "one-way push from repo-sync-a (forced command)" },
     { type = "out", proto = "udp", dport = "53", dest = "10.90.101.1", comment = "DNS on edge-gw-a" },

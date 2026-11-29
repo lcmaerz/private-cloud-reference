@@ -15,7 +15,14 @@
   hosts: role_edge_gw
   become: true
   gather_facts: true
+  vars_files:
+    - "vars/site-{{ cloud_ref.site }}.yml"
   vars:
+    # Far ends of this site's inter-site flows: they sit behind the other gateway.
+    intersite_remote: >-
+      {{ (edge_intersite_flows | default([]) | selectattr('dir', 'eq', 'out') | map(attribute='dst') | list
+          + edge_intersite_flows | default([]) | selectattr('dir', 'eq', 'in') | map(attribute='src') | list)
+         | unique | map('regex_replace', '$', '/32') | list }}
     wg0_address: "10.90.254.{{ (cloud_ref.site == 'a') | ternary(1, 2) }}"
     # Per site from the contract (SITE_*_WG0_PORT in .env); 51820 is only the ASM-02 default.
     wg0_port: "{{ cloud_ref.wg0_port | default(51820) }}"
@@ -114,20 +121,55 @@
           {%   if kf is file and hostvars[h].cloud_ref.wg0_endpoint is defined %}
 
           [Peer]
-          # {{ h }} (Plane 3, inter-site): its key as handed over by its own run
+          # {{ h }} (Plane 3, inter-site): its key as handed over by its own run. AllowedIPs:
+          # its wg0 address plus the far ends of this site's inter-site flows (vars/site-*.yml),
+          # so cryptokey routing admits exactly those sources and nothing else.
           PublicKey = {{ lookup('ansible.builtin.file', kf) | trim }}
-          AllowedIPs = {{ hostvars[h].cloud_ref.address }}/32
+          AllowedIPs = {{ ([hostvars[h].cloud_ref.address ~ '/32'] + intersite_remote) | join(', ') }}
           Endpoint = {{ hostvars[h].cloud_ref.wg0_endpoint }}
           PersistentKeepalive = 25
           {%   endif %}
           {% endfor %}
       register: wg0_conf
 
-    - name: wg0 up
+    - name: Is wg0 up already?
+      ansible.builtin.command: systemctl is-active wg-quick@wg0
+      register: wg0_active
+      changed_when: false
+      failed_when: false
+
+    - name: wg0 up (first run)
+      when: wg0_active.stdout != 'active'
       ansible.builtin.systemd_service:
         name: wg-quick@wg0
         enabled: true
-        state: "{{ wg0_conf.changed | ternary('restarted', 'started') }}"
+        state: started
+
+    # A running wg0 carries this very Ansible connection: change the gateway peers' AllowedIPs
+    # in place with `wg set` and add the routes wg-quick would add at start; never restart the
+    # tunnel. Never `systemctl reload` / `wg syncconf` either: the config holds no PrivateKey
+    # (PostUp loads it), and syncconf then removes the interface's key: wg0 dies (RFC F-44).
+    - name: wg0 peers changed in place
+      when: wg0_active.stdout == 'active' and wg0_conf.changed
+      ansible.builtin.shell: |
+        set -eu
+        {% for h in groups['role_edge_gw'] | default([]) if h != inventory_hostname %}
+        {%   set kf = playbook_dir ~ '/../lab/workstation/keys/' ~ h ~ '.wg0.pub' %}
+        {%   if kf is file and hostvars[h].cloud_ref.wg0_endpoint is defined %}
+        wg set wg0 peer '{{ lookup('ansible.builtin.file', kf) | trim }}' allowed-ips '{{ ([hostvars[h].cloud_ref.address ~ '/32'] + intersite_remote) | join(',') }}'
+        {%   endif %}
+        {% endfor %}
+        {% for r in intersite_remote %}
+        ip route replace {{ r }} dev wg0
+        {% endfor %}
+        # The key must still be there.
+        [ "$(wg show wg0 private-key)" != "(none)" ]
+      changed_when: true
+
+    - name: wg0 enabled at boot
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg0
+        enabled: true
 
     - name: Day-0 input filter
       when: not edge_full_config

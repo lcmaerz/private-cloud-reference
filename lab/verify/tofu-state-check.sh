@@ -43,7 +43,7 @@ print("encrypted" if "encrypted_data" in d and "resources" not in d else "plaint
 import subprocess, sys
 raw = open(sys.argv[1], "rb").read()
 items = [("cloud-ref-tofu", "state-passphrase")] + [
-    ("cloud-ref-pve", "site-a/%s@pve!cloud-ref" % u) for u in ("tofu-tenant", "tofu-platform", "tofu-probe")]
+    ("cloud-ref-pve", "site-a/%s@pve!cloud-ref" % u) for u in ("tofu-tenant", "tofu-tenant-b", "tofu-platform", "tofu-probe")]
 hits = []
 for svc, acct in items:
     r = subprocess.run(["security", "find-generic-password", "-s", svc, "-a", acct, "-w"], capture_output=True, text=True)

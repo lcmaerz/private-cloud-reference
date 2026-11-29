@@ -1,0 +1,80 @@
+# step-cert.yml: one certificate from the site's CA (included by pki.yml, play 2, per entry of
+# `certs`). Vars: cert = {file, name, sans, group (optional)}, plus tls, ca_host, ca_url.
+# Valid = chains to the root and more than an hour left; renewal is the timer's job. A missing
+# or invalid certificate is (re-)enrolled; with reenroll=true every one is re-keyed and the
+# replaced certificate revoked on the CA (card reenroll).
+- name: "{{ cert.file }}: valid certificate present?"
+  ansible.builtin.shell: |
+    c={{ tls }}/{{ cert.file }}.crt
+    if [ -s $c ] && /usr/bin/step-cli certificate verify $c \
+         --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt >/dev/null 2>&1; then
+      serial=$(/usr/bin/step-cli certificate inspect $c --format json \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["serial_number"])')
+      if /usr/bin/step-cli certificate needs-renewal $c --expires-in 1h >/dev/null 2>&1; then
+        echo "missing $serial"
+      else
+        echo "valid $serial"
+      fi
+    else
+      echo "missing -"
+    fi
+  register: have
+  changed_when: false
+
+- name: "{{ cert.file }}: enrol?"
+  ansible.builtin.set_fact:
+    enrol: "{{ have.stdout.split()[0] == 'missing' or (reenroll | default(false) | bool) }}"
+    old_serial: "{{ have.stdout.split()[1] if have.stdout.split()[0] == 'valid' else '' }}"
+
+- name: "{{ cert.file }}: one-time token from the site's CA (5 minutes, exactly these SANs)"
+  when: enrol
+  delegate_to: "{{ ca_host }}"
+  ansible.builtin.shell: |
+    /usr/bin/step-cli ca token {{ cert.name }} {% for s in cert.sans %}--san {{ s }} {% endfor %}\
+      --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \
+      --ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt --not-after 5m
+  register: token
+  changed_when: false
+  no_log: true
+
+- name: "{{ cert.file }}: key generated here, certificate from the site's CA"
+  when: enrol
+  ansible.builtin.shell: |
+    set -eu
+    umask 077
+    # The token arrives on stdin and sits in the argv of step for this one request only:
+    # it is single-use, valid 5 minutes and bound to exactly these SANs.
+    t=$(cat)
+    b={{ tls }}/{{ cert.file }}
+    # New key and certificate next to the old ones; swapped in only once issued.
+    /usr/bin/step-cli ca certificate {{ cert.name }} $b.crt.new $b.key.new \
+      --token "$t" \
+      --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt --force >/dev/null
+    t=
+    {% if cert.group is defined %}
+    chgrp {{ cert.group }} $b.crt.new $b.key.new; chmod 0640 $b.key.new; chmod 0644 $b.crt.new
+    {% endif %}
+    mv -f $b.key.new $b.key
+    mv -f $b.crt.new $b.crt
+    logger -t cloud-ref-cert -p auth.notice "certificate {{ cert.file }} enrolled{{ ' (re-key, previous serial ' ~ old_serial ~ ' to be revoked)' if old_serial else '' }}"
+  args:
+    stdin: "{{ token.stdout }}"
+  no_log: true
+  changed_when: true
+
+- name: "{{ cert.file }}: revoke the replaced certificate on the site's CA"
+  when: enrol and old_serial | length > 0
+  delegate_to: "{{ ca_host }}"
+  ansible.builtin.shell: |
+    set -eu
+    o="--ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt"
+    t=$(/usr/bin/step-cli ca token {{ old_serial }} --revoke --provisioner cloud-ref-ansible \
+      --provisioner-password-file /etc/step-ca/secrets/provisioner-password $o --not-after 5m)
+    /usr/bin/step-cli ca revoke {{ old_serial }} --token "$t" --reason "re-enrolled {{ inventory_hostname }} {{ cert.file }}" $o
+  changed_when: true
+
+- name: "{{ cert.file }}: group for the renewal script to keep"
+  ansible.builtin.copy:
+    dest: "{{ tls }}/{{ cert.file }}.group"
+    mode: "0644"
+    content: "{{ cert.group | default('root') }}\n"

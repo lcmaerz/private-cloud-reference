@@ -1,0 +1,403 @@
+# obs.yml: security log path (card sec-receivers; section 6 observability, R-02, R-04).
+#
+#   ansible-playbook playbooks/obs.yml          after pki.yml (certificates) and repo.yml (packages)
+#
+# obs-core-b (Site B): Loki on loopback with auth_enabled; Nginx on 443 is the only listener:
+#   mTLS (client certificates chaining to the cloud-ref root, issuer pinned to ca-a's
+#   intermediate), the client certificate's CN maps to exactly one X-Scope-OrgID
+#   (security-tenant-<t>), push endpoint only, everything else 403.
+# alloy-gw-a (Site A): one pipeline per tenant: OTLP/gRPC receiver with mTLS on the tenant's
+#   own port (43181 tenant A, 43182 tenant B; edge-gw-a pins each tenant VLAN to its port),
+#   agent labels dropped, tenant_id/data_class/stream set from the port, rate limit, hex audit
+#   fields dropped, the regex corpus (config/scrub/patterns.json), then loki.write to
+#   obs-core-b over wg0 with that tenant's own client certificate.
+# Tenant VMs: auditd rules (execve by logged-in users, identity files, /tmp/canary), audit
+#   log readable by the alloy group; yara rule set and a 15-second scan of /tmp writing JSON
+#   lines; Alloy agent (MemoryMax=192M, CPUQuota=15%) shipping both to its receiver.
+- name: Loki and the write-only proxy (obs-core-b)
+  hosts: role_obs_core
+  become: true
+  gather_facts: false
+  vars:
+    loki_retention: 744h   # 31 days
+    obs_pipelines: >-
+      {%- set out = [] -%}
+      {%- for g in groups['role_alloy_gw'] | default([]) -%}
+      {%-   for t in groups['role_app'] | default([]) | map('extract', hostvars, ['cloud_ref'])
+                    | selectattr('site', 'eq', hostvars[g].cloud_ref.site) | map(attribute='tenant') | unique | sort -%}
+      {%-     set _ = out.append({'cn': 'sec-tenant-' ~ t ~ '.' ~ g ~ '.msp.internal', 'orgid': 'security-tenant-' ~ t}) -%}
+      {%-   endfor -%}
+      {%- endfor -%}
+      {{ out }}
+  tasks:
+    - name: Loki and Nginx (from the mirror)
+      ansible.builtin.dnf:
+        name: [loki, nginx]
+        state: present
+
+    - name: Loki config
+      ansible.builtin.template:
+        src: loki.yaml.j2
+        dest: /etc/loki/config.yml
+        owner: root
+        group: loki
+        mode: "0640"
+      notify: Restart loki
+
+    - name: Loki data directory
+      ansible.builtin.file:
+        path: /var/lib/loki
+        state: directory
+        owner: loki
+        group: loki
+        mode: "0750"
+
+    - name: Nginx config
+      ansible.builtin.template:
+        src: nginx-obs.conf.j2
+        dest: /etc/nginx/conf.d/cloud-ref-obs.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: No stock default server on :80
+      ansible.builtin.shell: |
+        set -eu
+        f=/etc/nginx/nginx.conf
+        if grep -qE '^\s*listen\s+(\[::\]:)?80' "$f"; then
+          python3 - "$f" <<'PY'
+        import re, sys
+        p = sys.argv[1]; s = open(p).read()
+        # Drop the stock server { listen 80 ... } block: obs-core-b listens on 443 only.
+        s2 = re.sub(r"\n    server \{\n        listen       80;.*?\n    \}\n", "\n", s, flags=re.S)
+        if s2 == s:
+            sys.exit("stock server block not found in nginx.conf")
+        open(p, "w").write(s2)
+        PY
+          echo changed
+        fi
+      register: ngxstock
+      changed_when: "'changed' in ngxstock.stdout"
+      notify: Reload nginx
+
+    - name: SELinux lets Nginx read the certificates and reach Loki on loopback
+      ansible.builtin.shell: |
+        set -eu
+        c=0
+        if [ "$(getsebool httpd_can_network_connect | awk '{print $3}')" != on ]; then setsebool -P httpd_can_network_connect 1; c=1; fi
+        if [ "$(stat -c %C /etc/cloud-ref/tls | cut -d: -f3)" != cert_t ]; then chcon -R -t cert_t /etc/cloud-ref/tls; c=1; fi
+        echo $c
+      register: selx
+      changed_when: selx.stdout | trim == '1'
+
+    - name: Loki and Nginx running
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [loki, nginx]
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (Loki ready on loopback only, Nginx on 443 only)
+      ansible.builtin.shell: |
+        set -eu
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:3100/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:3100/ready >/dev/null
+        # Listeners: Loki only on loopback (no memberlist), Nginx only on the VLAN address :443.
+        ss -Hltnp | grep '"loki"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
+        [ "$(ss -Hltnp | grep '"nginx"' | awk '{print $4}' | sort -u)" = "{{ cloud_ref.address }}:443" ]
+      changed_when: false
+
+  handlers:
+    - name: Restart loki
+      ansible.builtin.systemd_service:
+        name: loki
+        state: restarted
+    - name: Reload nginx
+      ansible.builtin.shell: nginx -t && systemctl reload nginx
+      changed_when: true
+
+- name: Per-tenant security receivers (alloy-gw-a)
+  hosts: role_alloy_gw
+  become: true
+  gather_facts: false
+  vars:
+    obs_core_ip: "{{ hostvars[groups['role_obs_core'][0]].cloud_ref.address }}"
+    scrub_patterns: "{{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns }}"
+    sec_ports: { a: 43181, b: 43182 }
+    gw_pipelines: >-
+      {%- set out = [] -%}
+      {%- for h in groups['role_app'] | default([]) if hostvars[h].cloud_ref.site == cloud_ref.site -%}
+      {%-   set c = hostvars[h].cloud_ref -%}
+      {%-   if c.tenant not in (out | map(attribute='tenant') | list) -%}
+      {%-     set _ = out.append({'tenant': c.tenant, 'data_class': c.data_class, 'port': sec_ports[c.tenant], 'orgid': 'security-tenant-' ~ c.tenant}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ out | sort(attribute='tenant') }}
+  tasks:
+    - name: Alloy (from the mirror)
+      ansible.builtin.dnf:
+        name: alloy
+        state: present
+
+    - name: Pipelines
+      ansible.builtin.template:
+        src: alloy-gw.alloy.j2
+        dest: /etc/alloy/config.alloy
+        owner: root
+        group: alloy
+        mode: "0640"
+      notify: Restart alloy
+
+    - name: Alloy's own UI on loopback only
+      ansible.builtin.lineinfile:
+        path: /etc/sysconfig/alloy
+        regexp: '^CUSTOM_ARGS='
+        line: 'CUSTOM_ARGS="--server.http.listen-addr=127.0.0.1:12345 --disable-reporting"'
+      notify: Restart alloy
+
+    - name: Alloy running
+      ansible.builtin.systemd_service:
+        name: alloy
+        enabled: true
+        state: started
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (config loads, one receiver per tenant listening)
+      ansible.builtin.shell: |
+        set -eu
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:12345/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:12345/-/ready >/dev/null
+        {% for p in gw_pipelines %}
+        ss -Hltn "sport = :{{ p.port }}" | grep -q "{{ cloud_ref.address }}:{{ p.port }}"
+        {% endfor %}
+      changed_when: false
+
+  handlers:
+    - name: Restart alloy
+      ansible.builtin.systemd_service:
+        name: alloy
+        state: restarted
+
+- name: Security events on the tenant VMs (auditd, yara, Alloy agent)
+  hosts: role_app
+  become: true
+  gather_facts: false
+  vars:
+    alloy_gw_ip: "{{ hostvars[groups['role_alloy_gw'][0]].cloud_ref.address }}"
+    sec_port: "{{ {'a': 43181, 'b': 43182}[cloud_ref.tenant] }}"
+  tasks:
+    - name: Packages (from the mirror)
+      ansible.builtin.dnf:
+        name: [audit, audit-rules, yara, alloy]   # EL10: augenrules and rules.d live in audit-rules
+        state: present
+
+    - name: auditd running
+      ansible.builtin.systemd_service:
+        name: auditd
+        enabled: true
+        state: started
+
+    - name: Audit rules (execve by logged-in users, identity files, the canary)
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/50-cloud-ref.rules
+        mode: "0640"
+        content: |
+          ## Managed by obs.yml (card sec-receivers).
+          -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k cloud-ref-exec
+          -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -k cloud-ref-exec
+          -a always,exit -F arch=b64 -F path=/etc/passwd -F perm=wa -k cloud-ref-identity
+          -a always,exit -F arch=b64 -F path=/etc/shadow -F perm=wa -k cloud-ref-identity
+          -a always,exit -F arch=b64 -F path=/etc/group -F perm=wa -k cloud-ref-identity
+          -a always,exit -F arch=b64 -F path=/etc/sudoers -F perm=wa -k cloud-ref-identity
+          -a always,exit -F arch=b64 -F path=/tmp/canary -F perm=wa -k cloud-ref-canary
+      register: rules
+
+    - name: Audit log readable by the alloy group
+      ansible.builtin.lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: '^log_group\s*='
+        line: log_group = alloy
+      register: auditconf
+
+    # auditd reads log_group at start and on SIGHUP only; files it creates afterwards (after a
+    # rotation) get the group. It refuses `systemctl restart`, and a HUP is enough.
+    - name: auditd rereads its config
+      when: auditconf.changed
+      ansible.builtin.shell: kill -HUP "$(pidof auditd)"
+      changed_when: true
+
+    - name: Audit directory and existing logs for the alloy group (log_group covers new files only)
+      ansible.builtin.shell: |
+        set -eu
+        c=0
+        [ "$(stat -c '%G %a' /var/log/audit)" = "alloy 750" ] || { chgrp alloy /var/log/audit; chmod 0750 /var/log/audit; c=1; }
+        for f in /var/log/audit/audit.log*; do
+          [ "$(stat -c %G "$f")" = alloy ] || { chgrp alloy "$f"; chmod 0640 "$f"; c=1; }
+        done
+        echo $c
+      register: auditperm
+      changed_when: auditperm.stdout | trim == '1'
+
+    - name: Rules loaded (also after an auditd restart that loaded an older set)
+      ansible.builtin.shell: |
+        set -eu
+        if [ "{{ rules.changed }}" = True ] || ! auditctl -l | grep -q 'key=cloud-ref-exec'; then
+          augenrules --load >/dev/null
+          echo loaded
+        fi
+        grep -q 'key cloud-ref-exec\|-k cloud-ref-exec' /etc/audit/audit.rules
+      register: loaded
+      changed_when: "'loaded' in loaded.stdout"
+
+    - name: yara rules and log directory
+      ansible.builtin.file:
+        path: "{{ item.p }}"
+        state: directory
+        mode: "{{ item.m }}"
+        group: "{{ item.g }}"
+      loop:
+        - { p: /etc/cloud-ref/yara, m: "0755", g: root }
+        - { p: /var/log/cloud-ref, m: "0750", g: alloy }
+
+    - name: yara rule set
+      ansible.builtin.copy:
+        dest: /etc/cloud-ref/yara/cloud-ref.yar
+        mode: "0644"
+        content: |
+          // Managed by obs.yml. Canary for the detection pipeline (V-05): tests the path from
+          // the VM to Loki, not detection quality.
+          rule cloud_ref_canary
+          {
+              strings:
+                  $c = "CLOUD-REF-CANARY-7f3a91"
+              condition:
+                  $c
+          }
+
+    - name: yara scan script (new findings only, one JSON line each)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-yara-scan
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Managed by obs.yml. Scans /tmp with the cloud-ref rules; logs each (rule, file,
+          # mtime) once as a JSON line to /var/log/cloud-ref/yara.log for the Alloy agent.
+          set -uo pipefail
+          log=/var/log/cloud-ref/yara.log; state=/var/lib/cloud-ref-yara.seen
+          touch "$log" "$state"; chgrp alloy "$log"; chmod 0640 "$log"
+          /usr/bin/yara -r -w /etc/cloud-ref/yara/cloud-ref.yar /tmp 2>/dev/null | while read -r rule path; do
+            [ -f "$path" ] || continue
+            id="$rule $(stat -c %Y "$path") $path"
+            grep -qxF "$id" "$state" && continue
+            printf '%s\n' "$id" >> "$state"
+            python3 -c 'import json, sys, time, socket
+          print(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "host": socket.gethostname(),
+                            "scanner": "yara", "rule": sys.argv[1], "path": sys.argv[2]}))' "$rule" "$path" >> "$log"
+          done
+          exit 0
+
+    # A long-running loop, not a timer: every timer run would add two SERVICE_START/STOP
+    # audit records to the security stream.
+    - name: yara scan every 15 seconds (service)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloud-ref-yara-scan.service
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          [Unit]
+          Description=cloud-ref: yara scan of /tmp every 15 seconds
+          [Service]
+          Nice=10
+          IOSchedulingClass=idle
+          ExecStart=/bin/bash -c 'while :; do /usr/local/sbin/cloud-ref-yara-scan; sleep 15; done'
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      register: yaraunit
+
+    - name: Old yara timer gone
+      ansible.builtin.shell: |
+        if [ -e /etc/systemd/system/cloud-ref-yara-scan.timer ]; then
+          systemctl disable --now cloud-ref-yara-scan.timer >/dev/null 2>&1 || true
+          rm -f /etc/systemd/system/cloud-ref-yara-scan.timer; echo removed
+        fi
+      register: oldtimer
+      changed_when: "'removed' in oldtimer.stdout"
+
+    - name: yara scanner running
+      ansible.builtin.systemd_service:
+        name: cloud-ref-yara-scan.service
+        enabled: true
+        state: "{{ yaraunit.changed | ternary('restarted', 'started') }}"
+        daemon_reload: "{{ yaraunit.changed or oldtimer.changed }}"
+
+    - name: Agent config
+      ansible.builtin.template:
+        src: alloy-agent.alloy.j2
+        dest: /etc/alloy/config.alloy
+        owner: root
+        group: alloy
+        mode: "0640"
+      notify: Restart alloy
+
+    - name: Agent UI on loopback only
+      ansible.builtin.lineinfile:
+        path: /etc/sysconfig/alloy
+        regexp: '^CUSTOM_ARGS='
+        line: 'CUSTOM_ARGS="--server.http.listen-addr=127.0.0.1:12345 --disable-reporting"'
+      notify: Restart alloy
+
+    - name: Drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/alloy.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Agent resource limits (section 6)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alloy.service.d/cloud-ref-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          [Service]
+          MemoryMax=192M
+          CPUQuota=15%
+      register: limits
+      notify: Restart alloy
+
+    - name: systemd reload for the drop-in
+      when: limits.changed
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Agent running
+      ansible.builtin.systemd_service:
+        name: alloy
+        enabled: true
+        state: started
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (rules loaded, agent ready, limits in force)
+      ansible.builtin.shell: |
+        set -eu
+        auditctl -l | grep -q 'key=cloud-ref-exec'
+        auditctl -l | grep -q 'key=cloud-ref-canary'
+        auditctl -l | grep -q 'key=cloud-ref-identity'
+        [ "$(stat -c %G /var/log/audit/audit.log)" = alloy ]
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:12345/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:12345/-/ready >/dev/null
+        [ "$(systemctl show alloy -p MemoryMax --value)" = 201326592 ]
+        [ "$(systemctl show alloy -p CPUQuotaPerSecUSec --value)" = 150ms ]
+      changed_when: false
+
+  handlers:
+    - name: Restart alloy
+      ansible.builtin.systemd_service:
+        name: alloy
+        state: restarted

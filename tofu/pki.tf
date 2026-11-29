@@ -86,6 +86,8 @@ module "ca_a_firewall" {
   addresses = ["10.90.${local.ca_vms.a.vlan}.12"]
   rules = [
     { type = "in", proto = "tcp", dport = "443", source = "10.90.${local.ca_vms.a.vlan}.0/24", comment = "step-ca for its own VLAN (platform hosts, edge-gw-a)" },
+    { type = "in", proto = "tcp", dport = "443", source = "10.90.110.0/24", comment = "step-ca for tenant A's agents (via edge-gw-a)" },
+    { type = "in", proto = "tcp", dport = "443", source = "10.90.120.0/24", comment = "step-ca for tenant B's agents (via edge-gw-a)" },
     { type = "in", proto = "tcp", dport = "22", source = "10.90.${local.ca_vms.a.vlan}.1", comment = "SSH via edge-gw-a (Ansible jump)" },
     { type = "out", proto = "udp", dport = "53", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "DNS on edge-gw-a" },
     { type = "out", proto = "tcp", dport = "53", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "DNS on edge-gw-a" },

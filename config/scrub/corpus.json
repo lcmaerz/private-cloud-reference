@@ -6,40 +6,150 @@
     "(IBAN registry examples, card-network test numbers, the AHV example number), never real data."
   ],
   "positive": [
-    {"in": "payout to CH9300762011623852957 queued", "out": "payout to [REDACTED:iban] queued"},
-    {"in": "iban=CH93 0076 2011 6238 5295 7 status=ok", "out": "iban=[REDACTED:iban] status=ok"},
-    {"in": "LI21088100002324013AA", "out": "[REDACTED:iban]"},
-    {"in": "Konto LI21 0881 0000 2324 013A A.", "out": "Konto [REDACTED:iban]."},
-    {"in": "debtor DE89370400440532013000", "out": "debtor [REDACTED:iban]"},
-    {"in": "\"iban\":\"DE89 3704 0044 0532 0130 00\"", "out": "\"iban\":\"[REDACTED:iban]\""},
-    {"in": "AT611904300234573201,EUR,12.50", "out": "[REDACTED:iban],EUR,12.50"},
-    {"in": "AT61 1904 3002 3457 3201", "out": "[REDACTED:iban]"},
-    {"in": "FR1420041010050500013M02606 rejected", "out": "[REDACTED:iban] rejected"},
-    {"in": "FR14 2004 1010 0505 0001 3M02 606", "out": "[REDACTED:iban]"},
-    {"in": "IT60X0542811101000000123456", "out": "[REDACTED:iban]"},
-    {"in": "to=IT60 X054 2811 1010 0000 0123 456;", "out": "to=[REDACTED:iban];"},
-    {"in": "from CH9300762011623852957 to DE89370400440532013000", "out": "from [REDACTED:iban] to [REDACTED:iban]"},
-    {"in": "insured 756.9217.0769.85 enrolled", "out": "insured [REDACTED:ahv] enrolled"},
-    {"in": "AHV-Nr.: 7569217076985", "out": "AHV-Nr.: [REDACTED:ahv]"},
-    {"in": "no AVS 7569217076985 fourni", "out": "no AVS [REDACTED:ahv] fourni"},
-    {"in": "navs=7569217076985", "out": "navs=[REDACTED:ahv]"},
-    {"in": "Sozialversicherungsnummer 7569217076985 geprueft", "out": "Sozialversicherungsnummer [REDACTED:ahv] geprueft"},
-    {"in": "{\"ssn\": \"7569217076985\"}", "out": "{\"ssn\": \"[REDACTED:ahv]\"}"},
-    {"in": "AHV 756.9217.0769.85", "out": "AHV [REDACTED:ahv]"},
-    {"in": "card 4111111111111111 declined", "out": "card [REDACTED:pan] declined"},
-    {"in": "pan=4111 1111 1111 1111", "out": "pan=[REDACTED:pan]"},
-    {"in": "pan=4111-1111-1111-1111", "out": "pan=[REDACTED:pan]"},
-    {"in": "pan=4111 1111-1111 1111", "out": "pan=[REDACTED:pan]"},
-    {"in": "5555555555554444", "out": "[REDACTED:pan]"},
-    {"in": "mc 5105 1051 0510 5100 ok", "out": "mc [REDACTED:pan] ok"},
-    {"in": "mc2 2223003122003222", "out": "mc2 [REDACTED:pan]"},
-    {"in": "mc2 2720 9999 9999 9999", "out": "mc2 [REDACTED:pan]"},
-    {"in": "visa13 4222222222222", "out": "visa13 [REDACTED:pan]"},
-    {"in": "visa19 4111111111111111110", "out": "visa19 [REDACTED:pan]"},
-    {"in": "amex 378282246310005", "out": "amex [REDACTED:pan]"},
-    {"in": "amex 3782 822463 10005", "out": "amex [REDACTED:pan]"},
-    {"in": "amex 3714-496353-98431", "out": "amex [REDACTED:pan]"},
-    {"in": "refund 4111111111111111 to CH9300762011623852957 for AHV 7569217076985", "out": "refund [REDACTED:pan] to [REDACTED:iban] for AHV [REDACTED:ahv]"}
+    {
+      "in": "payout to CH9300762011623852957 queued",
+      "out": "payout to [REDACTED:iban] queued"
+    },
+    {
+      "in": "iban=CH93 0076 2011 6238 5295 7 status=ok",
+      "out": "iban=[REDACTED:iban] status=ok"
+    },
+    {
+      "in": "LI21088100002324013AA",
+      "out": "[REDACTED:iban]"
+    },
+    {
+      "in": "Konto LI21 0881 0000 2324 013A A.",
+      "out": "Konto [REDACTED:iban]."
+    },
+    {
+      "in": "debtor DE89370400440532013000",
+      "out": "debtor [REDACTED:iban]"
+    },
+    {
+      "in": "\"iban\":\"DE89 3704 0044 0532 0130 00\"",
+      "out": "\"iban\":\"[REDACTED:iban]\""
+    },
+    {
+      "in": "AT611904300234573201,EUR,12.50",
+      "out": "[REDACTED:iban],EUR,12.50"
+    },
+    {
+      "in": "AT61 1904 3002 3457 3201",
+      "out": "[REDACTED:iban]"
+    },
+    {
+      "in": "FR1420041010050500013M02606 rejected",
+      "out": "[REDACTED:iban] rejected"
+    },
+    {
+      "in": "FR14 2004 1010 0505 0001 3M02 606",
+      "out": "[REDACTED:iban]"
+    },
+    {
+      "in": "IT60X0542811101000000123456",
+      "out": "[REDACTED:iban]"
+    },
+    {
+      "in": "to=IT60 X054 2811 1010 0000 0123 456;",
+      "out": "to=[REDACTED:iban];"
+    },
+    {
+      "in": "from CH9300762011623852957 to DE89370400440532013000",
+      "out": "from [REDACTED:iban] to [REDACTED:iban]"
+    },
+    {
+      "in": "insured 756.9217.0769.85 enrolled",
+      "out": "insured [REDACTED:ahv] enrolled"
+    },
+    {
+      "in": "AHV-Nr.: 7569217076985",
+      "out": "AHV-Nr.: [REDACTED:ahv]"
+    },
+    {
+      "in": "no AVS 7569217076985 fourni",
+      "out": "no AVS [REDACTED:ahv] fourni"
+    },
+    {
+      "in": "navs=7569217076985",
+      "out": "navs=[REDACTED:ahv]"
+    },
+    {
+      "in": "Sozialversicherungsnummer 7569217076985 geprueft",
+      "out": "Sozialversicherungsnummer [REDACTED:ahv] geprueft"
+    },
+    {
+      "in": "{\"ssn\": \"7569217076985\"}",
+      "out": "{\"ssn\": \"[REDACTED:ahv]\"}"
+    },
+    {
+      "in": "AHV 756.9217.0769.85",
+      "out": "AHV [REDACTED:ahv]"
+    },
+    {
+      "in": "card 4111111111111111 declined",
+      "out": "card [REDACTED:pan] declined"
+    },
+    {
+      "in": "pan=4111 1111 1111 1111",
+      "out": "pan=[REDACTED:pan]"
+    },
+    {
+      "in": "pan=4111-1111-1111-1111",
+      "out": "pan=[REDACTED:pan]"
+    },
+    {
+      "in": "pan=4111 1111-1111 1111",
+      "out": "pan=[REDACTED:pan]"
+    },
+    {
+      "in": "5555555555554444",
+      "out": "[REDACTED:pan]"
+    },
+    {
+      "in": "mc 5105 1051 0510 5100 ok",
+      "out": "mc [REDACTED:pan] ok"
+    },
+    {
+      "in": "mc2 2223003122003222",
+      "out": "mc2 [REDACTED:pan]"
+    },
+    {
+      "in": "mc2 2720 9999 9999 9999",
+      "out": "mc2 [REDACTED:pan]"
+    },
+    {
+      "in": "visa13 4222222222222",
+      "out": "visa13 [REDACTED:pan]"
+    },
+    {
+      "in": "visa19 4111111111111111110",
+      "out": "visa19 [REDACTED:pan]"
+    },
+    {
+      "in": "amex 378282246310005",
+      "out": "amex [REDACTED:pan]"
+    },
+    {
+      "in": "amex 3782 822463 10005",
+      "out": "amex [REDACTED:pan]"
+    },
+    {
+      "in": "amex 3714-496353-98431",
+      "out": "amex [REDACTED:pan]"
+    },
+    {
+      "in": "refund 4111111111111111 to CH9300762011623852957 for AHV 7569217076985",
+      "out": "refund [REDACTED:pan] to [REDACTED:iban] for AHV [REDACTED:ahv]"
+    },
+    {
+      "in": "type=EXECVE msg=audit(1795983621.116:13834): argc=3 a0=\"/usr/bin/insured\" a1=\"--ahv\" a2=\"7569217076985\"",
+      "out": "type=EXECVE msg=audit(1795983621.116:13834): argc=3 a0=\"/usr/bin/insured\" a1=\"--ahv\" a2=\"[REDACTED:ahv]\""
+    },
+    {
+      "in": "type=EXECVE msg=audit(1795983621.116:13835): argc=4 a0=\"/usr/bin/pay\" a1=\"CH9300762011623852957\" a2=\"4111111111111111\" a3=\"756.9217.0769.85\"",
+      "out": "type=EXECVE msg=audit(1795983621.116:13835): argc=4 a0=\"/usr/bin/pay\" a1=\"[REDACTED:iban]\" a2=\"[REDACTED:pan]\" a3=\"[REDACTED:ahv]\""
+    }
   ],
   "negative": [
     "TLS13 HANDSHAKE COMPLETE",
@@ -68,6 +178,8 @@
     "sha256=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
     "token=eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiI0MTExMTExMTExMTExMTExIn0.c2ln",
     "count=3782822463100050 items",
-    "pct=4111.1111 ratio=5555.5555"
+    "pct=4111.1111 ratio=5555.5555",
+    "type=EXECVE msg=audit(1795983621.116:13836): argc=3 a0=\"/usr/bin/order\" a1=\"--id\" a2=\"7561234567897\"",
+    "type=SYSCALL msg=audit(1795983621.116:13837): arch=c000003e syscall=59 success=yes exit=0 a0=55d0c1a4e2f0 a1=55d0c1a4e350 items=2 ppid=9473 pid=9474 auid=1000 uid=0 ses=25"
   ]
 }

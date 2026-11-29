@@ -9,7 +9,7 @@
 #   constraints DNS msp.internal + the site's IP ranges); x509 policy: only that site's
 #   hostnames (from the inventory) and IP ranges; leaves 7 days at most; one JWK provisioner
 #   whose key stays encrypted on the CA.
-# Play 2 (role_edge_gw, role_ca): root in the system trust store; a host certificate (key
+# Play 2 (all hosts the CAs serve): root in the system trust store; a host certificate (key
 #   generated on the host, one-time 5-minute token minted on the site's own CA); hourly
 #   renewal timer, renewing once less than 6 days are left (so about daily: an outage of the
 #   site's CA up to 6 days costs nothing) against the site's CA (each site renews locally:
@@ -38,7 +38,17 @@
     # x509 policy: this site's hosts only (inventory), and its IP ranges (same as the
     # intermediate's name constraints).
     site_names: >-
-      {{ groups['site_' ~ site] | map('regex_replace', '$', '.msp.internal') | list }}
+      {{ groups['site_' ~ site] | map('regex_replace', '$', '.msp.internal') | list + pipeline_names }}
+    # alloy-gw-a's per-tenant write-pipeline client certificates (card sec-receivers).
+    pipeline_names: >-
+      {%- set out = [] -%}
+      {%- for g in groups['role_alloy_gw'] | default([]) if hostvars[g].cloud_ref.site == site -%}
+      {%-   for h in groups['role_app'] | default([]) if hostvars[h].cloud_ref.site == site -%}
+      {%-     set n = 'sec-tenant-' ~ hostvars[h].cloud_ref.tenant ~ '.' ~ g ~ '.msp.internal' -%}
+      {%-     if n not in out %}{% set _ = out.append(n) %}{% endif -%}
+      {%-   endfor -%}
+      {%- endfor -%}
+      {{ out }}
     site_ips: "{{ {'a': ['10.90.96.0/19', '10.90.254.1/32'], 'b': ['10.90.192.0/19', '10.90.254.2/32', '10.90.252.0/24']}[site] }}"
   tasks:
     - name: Packages to the VM (verified on the workstation against Smallstep's signed checksums)
@@ -248,8 +258,13 @@
         state: restarted
         daemon_reload: true
 
-- name: Platform host certificates
-  hosts: role_edge_gw:role_ca
+- name: Host and service certificates
+  # Every host the site CAs serve. A host certificate (host.crt, key 0600 root) on all of
+  # them; hosts running Alloy add certificates readable by the alloy group: tenant agents a
+  # client certificate, alloy-gw-a its receivers' server certificate plus one client
+  # certificate per tenant write pipeline (sec-tenant-<t>.alloy-gw-a.msp.internal, which
+  # obs-core-b's Nginx maps to one Loki OrgID). obs-core-b's Nginx uses its host certificate.
+  hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core
   become: true
   gather_facts: false
   vars:
@@ -264,6 +279,21 @@
       {{ [fqdn, cloud_ref.address]
          + ([('10.90.101.1' if site == 'a' else '10.90.201.1')] if cloud_ref.role == 'edge_gw' else []) }}
     tls: /etc/cloud-ref/tls
+    site_tenants: >-
+      {{ groups['role_app'] | default([]) | map('extract', hostvars, ['cloud_ref'])
+         | selectattr('site', 'eq', site) | map(attribute='tenant') | unique | sort | list }}
+    certs: >-
+      {{ [{'file': 'host', 'name': fqdn, 'sans': sans}]
+         + ([{'file': 'alloy', 'name': fqdn, 'sans': [fqdn, cloud_ref.address], 'group': 'alloy'}]
+            if cloud_ref.role in ['app', 'alloy_gw'] else [])
+         + (pipeline_certs if cloud_ref.role == 'alloy_gw' else []) }}
+    pipeline_certs: >-
+      {%- set out = [] -%}
+      {%- for t in site_tenants -%}
+      {%-   set n = 'sec-tenant-' ~ t ~ '.' ~ fqdn -%}
+      {%-   set _ = out.append({'file': 'sec-tenant-' ~ t, 'name': n, 'sans': [n], 'group': 'alloy'}) -%}
+      {%- endfor -%}
+      {{ out }}
   tasks:
     - name: step-cli package (verified on the workstation)
       ansible.builtin.copy:
@@ -292,108 +322,59 @@
       ansible.builtin.file:
         path: "{{ tls }}"
         state: directory
-        mode: "0700"
+        mode: "0711"
 
-    - name: Does a valid host certificate exist?
-      # Valid = chains to the root and more than an hour left. Renewal is the timer's job; this
-      # only (re-)enrols a host without a usable certificate, or every host with reenroll=true.
-      ansible.builtin.shell: |
-        if [ -s {{ tls }}/host.crt ] && /usr/bin/step-cli certificate verify {{ tls }}/host.crt \
-             --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt >/dev/null 2>&1; then
-          serial=$(/usr/bin/step-cli certificate inspect {{ tls }}/host.crt --format json \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["serial_number"])')
-          if /usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt --expires-in 1h >/dev/null 2>&1; then
-            echo "missing $serial"
-          else
-            echo "valid $serial"
-          fi
-        else
-          echo "missing -"
-        fi
-      register: have
-      changed_when: false
+    - name: alloy group (Alloy's RPM reuses it) for the certificates Alloy reads
+      when: certs | selectattr('group', 'defined') | list | length > 0
+      ansible.builtin.group:
+        name: alloy
+        system: true
 
-    - name: Enrol?
-      ansible.builtin.set_fact:
-        enrol: "{{ have.stdout.split()[0] == 'missing' or (reenroll | default(false) | bool) }}"
-        old_serial: "{{ have.stdout.split()[1] if have.stdout.split()[0] == 'valid' else '' }}"
+    - name: Certificates
+      ansible.builtin.include_tasks: tasks/step-cert.yml
+      loop: "{{ certs }}"
+      loop_control:
+        loop_var: cert
+        label: "{{ cert.file }} ({{ cert.name }})"
 
-    - name: One-time token from the site's CA (5 minutes, for exactly these SANs)
-      when: enrol
-      delegate_to: "{{ ca_host }}"
-      ansible.builtin.shell: |
-        /usr/bin/step-cli ca token {{ fqdn }} {% for s in sans %}--san {{ s }} {% endfor %}\
-          --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \
-          --ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt --not-after 5m
-      register: token
-      changed_when: false
-      no_log: true
-
-    - name: Host key generated here, certificate from the site's CA
-      when: enrol
-      ansible.builtin.shell: |
-        set -eu
-        umask 077
-        # The token arrives on stdin and sits in the argv of step for this one request only:
-        # it is single-use, valid 5 minutes and bound to exactly these SANs.
-        t=$(cat)
-        # New key and certificate next to the old ones; swapped in only once issued.
-        /usr/bin/step-cli ca certificate {{ fqdn }} {{ tls }}/host.crt.new {{ tls }}/host.key.new \
-          --token "$t" \
-          --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt --force >/dev/null
-        t=
-        mv -f {{ tls }}/host.key.new {{ tls }}/host.key
-        mv -f {{ tls }}/host.crt.new {{ tls }}/host.crt
-        logger -t cloud-ref-cert -p auth.notice "host certificate enrolled{{ ' (re-key, previous serial ' ~ old_serial ~ ' to be revoked)' if old_serial else '' }}"
-      args:
-        stdin: "{{ token.stdout }}"
-      no_log: true
-      changed_when: true
-
-    - name: Revoke the replaced certificate on the site's CA (it could still be renewed otherwise)
-      when: enrol and old_serial | length > 0
-      delegate_to: "{{ ca_host }}"
-      ansible.builtin.shell: |
-        set -eu
-        o="--ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt"
-        t=$(/usr/bin/step-cli ca token {{ old_serial }} --revoke --provisioner cloud-ref-ansible \
-          --provisioner-password-file /etc/step-ca/secrets/provisioner-password $o --not-after 5m)
-        /usr/bin/step-cli ca revoke {{ old_serial }} --token "$t" --reason "re-enrolled {{ inventory_hostname }}" $o
-      changed_when: true
-
-    - name: Renewal script (expiry-aware logging; renews with less than 6 days left)
+    - name: Renewal script (every certificate in the TLS directory; renews with less than 6 days left)
       ansible.builtin.copy:
         dest: /usr/local/sbin/cloud-ref-cert-renew
         mode: "0755"
         content: |
           #!/bin/sh
           # Managed by pki.yml (cards pki-split, reenroll). Run hourly by cloud-ref-cert-renew.timer.
-          # Renews the host certificate against the site CA once less than 6 days are left, so a
-          # certificate is never more than about a day old when the CA becomes unreachable: an
-          # outage of up to 6 days costs nothing. An expired certificate cannot be renewed
-          # (step-ca refuses it): the host must be re-enrolled from the workstation.
-          c={{ tls }}/host.crt; k={{ tls }}/host.key
+          # Renews each certificate in {{ tls }} against the site CA once less than 6 days are
+          # left, so none is more than about a day old when the CA becomes unreachable: an outage
+          # of up to 6 days costs nothing. An expired certificate cannot be renewed (step-ca
+          # refuses it): the host must be re-enrolled from the workstation.
           r=/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
           ca=${CLOUD_REF_CA_URL:-{{ ca_url }}}   # override only for the failure drill (reenroll-check.sh)
-          t=cloud-ref-cert
+          t=cloud-ref-cert; rc=0
           fix="re-enrol from the workstation: ansible-playbook playbooks/pki.yml --limit {{ inventory_hostname }}"
-          if ! /usr/bin/step-cli certificate verify "$c" --roots "$r" >/dev/null 2>&1; then
-            logger -t $t -p auth.crit "host certificate expired or invalid, renewal impossible; $fix"
-            exit 1
-          fi
-          /usr/bin/step-cli certificate needs-renewal "$c" --expires-in "${CLOUD_REF_RENEW_WITHIN:-144h}" >/dev/null 2>&1 || exit 0
-          if /usr/bin/step-cli ca renew --force --ca-url "$ca" --root "$r" "$c" "$k" >/dev/null 2>&1; then
-            logger -t $t -p auth.info "host certificate renewed"
-            exit 0
-          fi
-          end=$(date -d "$(openssl x509 -in "$c" -noout -enddate | cut -d= -f2)" +%s)
-          left=$(( (end - $(date +%s)) / 3600 ))
-          if [ "$left" -lt 24 ]; then
-            logger -t $t -p auth.crit "host certificate renewal failed against $ca, ${left} h left; after expiry: $fix"
-          else
-            logger -t $t -p auth.warning "host certificate renewal failed against $ca, ${left} h left"
-          fi
-          exit 1
+          for c in {{ tls }}/*.crt; do
+            n=$(basename "$c" .crt); k=${c%.crt}.key
+            if ! /usr/bin/step-cli certificate verify "$c" --roots "$r" >/dev/null 2>&1; then
+              logger -t $t -p auth.crit "certificate $n expired or invalid, renewal impossible; $fix"
+              rc=1; continue
+            fi
+            /usr/bin/step-cli certificate needs-renewal "$c" --expires-in "${CLOUD_REF_RENEW_WITHIN:-144h}" >/dev/null 2>&1 || continue
+            if /usr/bin/step-cli ca renew --force --ca-url "$ca" --root "$r" "$c" "$k" >/dev/null 2>&1; then
+              g=$(cat "${c%.crt}.group" 2>/dev/null || echo root)
+              if [ "$g" != root ]; then chgrp "$g" "$c" "$k"; chmod 0640 "$k"; chmod 0644 "$c"; fi
+              logger -t $t -p auth.info "certificate $n renewed"
+              continue
+            fi
+            end=$(date -d "$(openssl x509 -in "$c" -noout -enddate | cut -d= -f2)" +%s)
+            left=$(( (end - $(date +%s)) / 3600 ))
+            if [ "$left" -lt 24 ]; then
+              logger -t $t -p auth.crit "certificate $n renewal failed against $ca, ${left} h left; after expiry: $fix"
+            else
+              logger -t $t -p auth.warning "certificate $n renewal failed against $ca, ${left} h left"
+            fi
+            rc=1
+          done
+          exit $rc
 
     - name: Renewal (hourly check)
       ansible.builtin.copy:
@@ -405,7 +386,7 @@
           content: |
             # Managed by pki.yml
             [Unit]
-            Description=cloud-ref: renew the host certificate with less than 6 days left (site CA {{ ca_url }})
+            Description=cloud-ref: renew certificates with less than 6 days left (site CA {{ ca_url }})
             [Service]
             Type=oneshot
             ExecStart=/usr/local/sbin/cloud-ref-cert-renew
@@ -413,7 +394,7 @@
           content: |
             # Managed by pki.yml
             [Unit]
-            Description=cloud-ref: hourly host certificate renewal check
+            Description=cloud-ref: hourly certificate renewal check
             [Timer]
             OnBootSec=5min
             OnUnitActiveSec=1h
@@ -430,15 +411,17 @@
         state: started
         daemon_reload: "{{ renew_units.changed }}"
 
-    - name: Actual state (chains to the root, issued by this site's intermediate, at most 7 days)
+    - name: Actual state (each chains to the root, issued by this site's intermediate, at most 7 days)
       ansible.builtin.shell: |
         set -eu
-        /usr/bin/step-cli certificate verify {{ tls }}/host.crt --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
-        /usr/bin/step-cli certificate inspect {{ tls }}/host.crt --format json | python3 -c '
+        for f in {{ certs | map(attribute='file') | join(' ') }}; do
+          /usr/bin/step-cli certificate verify {{ tls }}/$f.crt --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
+          /usr/bin/step-cli certificate inspect {{ tls }}/$f.crt --format json | python3 -c '
         import json, sys
         c = json.load(sys.stdin)
         assert c["issuer_dn"] == "CN=cloud-ref Intermediate CA {{ site | upper }}", c["issuer_dn"]
         # 7 days plus one minute of backdating by the CA.
         assert c["validity"]["length"] <= 7 * 86400 + 120, c["validity"]
         '
+        done
       changed_when: false

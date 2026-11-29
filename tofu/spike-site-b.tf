@@ -9,8 +9,9 @@ locals {
   site_b_template_vmid = 8290
   site_b_vmid_range    = [8200, 8299]
   site_b_vmids = {
-    edge_gw_b = 8201
-    ca_b      = 8212
+    edge_gw_b  = 8201
+    obs_core_b = 8210
+    ca_b       = 8212
   }
 }
 

@@ -105,7 +105,10 @@ if [ -z "$node" ]; then
   exit 1
 fi
 
-for user in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
+# Tenant B has its own token and pool on Site A only.
+users="tofu-tenant@pve tofu-platform@pve tofu-probe@pve"
+[ "$site" = site-a ] && users="tofu-tenant@pve tofu-tenant-b@pve tofu-platform@pve tofu-probe@pve"
+for user in $users; do
   short=${user%@pve}
   short=${short#tofu-}
   if ! use_token "$user"; then
@@ -114,9 +117,14 @@ for user in tofu-tenant@pve tofu-platform@pve tofu-probe@pve; do
   fi
   case "$short" in
     tenant)   record tenant.own_pool 200 "$(code /pools/cloud-ref)"
-              record tenant.platform_pool 403 "$(code /pools/cloud-ref-platform)" ;;
+              record tenant.platform_pool 403 "$(code /pools/cloud-ref-platform)"
+              [ "$site" = site-a ] && record tenant.tenant_b_pool 403 "$(code /pools/cloud-ref-tenant-b)" ;;
+    tenant-b) record tenant-b.own_pool 200 "$(code /pools/cloud-ref-tenant-b)"
+              record tenant-b.tenant_a_pool 403 "$(code /pools/cloud-ref)"
+              record tenant-b.platform_pool 403 "$(code /pools/cloud-ref-platform)" ;;
     platform) record platform.own_pool 200 "$(code /pools/cloud-ref-platform)"
-              record platform.tenant_pool 403 "$(code /pools/cloud-ref)" ;;
+              record platform.tenant_pool 403 "$(code /pools/cloud-ref)"
+              [ "$site" = site-a ] && record platform.tenant_b_pool 403 "$(code /pools/cloud-ref-tenant-b)" ;;
     probe)    record probe.tenant_pool 403 "$(code /pools/cloud-ref)"
               record probe.platform_pool 403 "$(code /pools/cloud-ref-platform)" ;;
   esac
@@ -160,7 +168,7 @@ echo "watch=$(systemctl is-active cloud-ref-token-expiry.timer)"
 EOF
 )
 record expiry.watch_timer active "$(printf '%s\n' "$exp" | sed -n 's/^watch=//p')"
-for u in tofu-tenant tofu-platform tofu-probe; do
+for u in $(printf '%s\n' $users | sed 's/@pve$//'); do
   line=$(printf '%s\n' "$exp" | grep "^token=$u@pve!")
   d=$(printf '%s\n' "$line" | sed -n 's/.* days=\([-0-9]*\).*/\1/p')
   echo "        $u: ${d:-?} days left"

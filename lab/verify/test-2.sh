@@ -80,7 +80,9 @@ delta() { # before after name
   echo $(( ${a:-0} - ${b:-0} ))
 }
 # Start a capture on the gateway: frames on <iface> whose IPv4 source is <src>, minus SSH
-# and the flows the tenant firewall permits (DNS/NTP to the VLAN's own gateway address).
+# and the flows the tenant firewall permits: DNS/NTP to the VLAN's own gateway address, the
+# package mirror (repo-serve-a:80), step-ca (ca-a:443) and the tenant's own security receiver
+# on alloy-gw-a (43181 for VLAN 110, 43182 for 120), which the agent uses all the time.
 # Prints the count and the destinations it counted when it ends.
 capture_start() { # iface src seconds outfile
   gwsh > "$4" 2>&1 <<EOF &
@@ -88,6 +90,7 @@ python3 - <<'PY'
 import socket, struct, time
 src = socket.inet_aton("$2")
 gwip = socket.inet_aton("10.90.$vlan.1")
+permitted = {("10.90.101.11", 80), ("10.90.101.12", 443), ("10.90.101.10", {110: 43181, 120: 43182}.get($vlan, 0))}
 seen = {}
 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
 s.bind(("$1", 0)); s.settimeout(1)
@@ -102,6 +105,7 @@ while time.time() < end:
         sp, dp = struct.unpack("!HH", f[14+ihl:18+ihl])
         if 22 in (sp, dp): continue
         if dst == gwip and dp in (53, 123): continue
+        if proto == 6 and (socket.inet_ntoa(dst), dp) in permitted: continue
     n += 1
     k = "%s/%d:%s" % (socket.inet_ntoa(dst), proto, dp)
     seen[k] = seen.get(k, 0) + 1
