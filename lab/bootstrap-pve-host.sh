@@ -609,10 +609,36 @@ IFACE
 
 sdn_get() { pvesh get "$1" --output-format json 2>/dev/null || echo '[]'; }
 
+# The host must not be a router on guest networks (RFC F-22). PVE creates the VNet bridges
+# with an IPv6 link-local address, and with the host's global forwarding on (an operator
+# environment may need it on vmbr0, F-18) a guest without its own firewall could use that
+# address as next hop and send IPv6 out of the host's uplink. IPv6 off and IPv4 forwarding
+# off on vmbr90 and every kit VNet bridge; udev applies the file again whenever a bridge is
+# recreated (SDN apply, boot). Writing net.ipv4.ip_forward resets per-interface IPv4
+# forwarding, so the check below verifies the running state, not the file.
+GUEST_SYSCTL="/etc/sysctl.d/90-cloud-ref-guest-nets.conf"
+ensure_guest_net_sysctl() { # site
+  local tmp ifc
+  tmp=$(mktemp)
+  {
+    echo "# cloud-ref sdn stage: the host is not a router on guest networks (RFC F-22)."
+    for ifc in "$GUEST_BRIDGE" $(sdn_vnets "$1" | cut -d: -f1); do
+      echo "net.ipv6.conf.$ifc.disable_ipv6 = 1"
+      echo "net.ipv4.conf.$ifc.forwarding = 0"
+    done
+  } > "$tmp"
+  if ! cmp -s "$tmp" "$GUEST_SYSCTL" 2>/dev/null; then
+    install -m 0644 "$tmp" "$GUEST_SYSCTL"
+    log OK "wrote $GUEST_SYSCTL"
+  fi
+  rm -f "$tmp"
+  sysctl -q -p "$GUEST_SYSCTL" >/dev/null
+}
+
 stage_sdn() {
   require_root
   require_pve
-  local site node changed=0
+  local site node ifc changed=0
   site=$(site_name)
   [[ "$site" == site-a || "$site" == site-b ]] || die "WG_OOB_ADDR must identify the site (10.90.253.1 or .2)"
   node=$(hostname -s)
@@ -666,6 +692,8 @@ for v in json.load(sys.stdin):
   done < <(sdn_vnets "$site")
   grant "/sdn/zones/localnetwork/$GUEST_BRIDGE" CloudRefNet tofu-platform@pve
 
+  ensure_guest_net_sysctl "$site"
+
   # Actual state
   ip -d link show "$GUEST_BRIDGE" | grep -q 'vlan_filtering 1' || die "$GUEST_BRIDGE is not VLAN-aware"
   [[ -z "$(ip -o addr show dev "$GUEST_BRIDGE")" ]] || die "$GUEST_BRIDGE carries an address: $(ip -o addr show dev "$GUEST_BRIDGE" | awk '{print $4}' | tr '\n' ' ')"
@@ -676,10 +704,15 @@ for v in json.load(sys.stdin):
   while IFS=: read -r vnet tag alias acl; do
     ip link show "$vnet" >/dev/null 2>&1 || die "vnet bridge $vnet is not up after the SDN apply"
   done < <(sdn_vnets "$site")
+  for ifc in "$GUEST_BRIDGE" $(sdn_vnets "$site" | cut -d: -f1); do
+    [[ -z "$(ip -o addr show dev "$ifc")" ]] || die "$ifc still carries an address: $(ip -o addr show dev "$ifc" | awk '{print $4}' | tr '\n' ' ')"
+    [[ "$(sysctl -n "net.ipv4.conf.$ifc.forwarding")" == "0" ]] || die "IPv4 forwarding is on for $ifc"
+  done
 
   cat <<NEXT
 [OK] sdn stage done on $node ($site): $GUEST_BRIDGE (VLAN-aware, no port, no address, IPv6 off),
      zone $SDN_ZONE, VNets $(sdn_vnets "$site" | cut -d: -f1,2 | tr '\n' ' ')
+     host not a router on guest networks: no address, IPv6 off, IPv4 forwarding off ($GUEST_SYSCTL)
      tenant ACL on: $(sdn_vnets "$site" | awk -F: '$4==1{print $1}' | tr '\n' ' ')
      platform ACL on: localnetwork/$GUEST_BRIDGE
 

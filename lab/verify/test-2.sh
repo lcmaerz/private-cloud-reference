@@ -25,7 +25,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
   site-a) host_ip=10.90.253.1; gw=edge-gw-a; gw_wg0=10.90.254.1; tenant=tenant-a-app-01; t_ip=10.90.110.21
-          probe=probe-a-110; p_ip=10.90.110.250; probe_vmid=8150; vlan=110 ;;
+          probe=probe-a-110; p_ip=10.90.110.250; probe_vmid=8150; vlan=110; vnet=vnetta ;;
   *) echo "usage: $0 site-a isolation" >&2; exit 2 ;;
 esac
 site=$1
@@ -215,6 +215,7 @@ echo cleaned=\$(ip -4 -o addr show dev eth0 | grep -c 10.90.$vlan.99)")
       d=$(delta "$c2" "$c3" "$n")
       record "step6.probe.counter_rose.$n" yes "$([ "$d" -gt 0 ] && echo yes || echo "no ($d)")"
     done
+    host_router_case
   fi
   # ACPI shutdown, hard stop only after 90 s (see test-1.sh).
   record step6.probe_stop 200 "$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST -H @"$hdr" \
@@ -224,6 +225,58 @@ echo cleaned=\$(ip -4 -o addr show dev eth0 | grep -c 10.90.$vlan.99)")
   record step6.probe_stopped_again stopped "$st"
   rm -f "$hdr"
   finish isolation
+}
+
+# Step 6, host as router (RFC F-22): the probe bypasses edge-gw-a and tries the hypervisor
+# host as next hop: IPv4 via the host's public address (needs an ARP answer on the VLAN),
+# IPv6 via any host link-local address on the VLAN, with a documentation-prefix source.
+# Nothing with those sources may appear on the host's physical uplink.
+host_router_case() {
+  hv4=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "ip -4 -o addr show dev vmbr0 | awk '{print \$4}' | cut -d/ -f1 | head -1")
+  # The host's EUI-64 link-local on the VNet bridge: what PVE assigns by default, and the
+  # next hop that leaked before F-22. Tried even when nothing answers on ff02::1.
+  hll=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "cat /sys/class/net/$vnet/address" | python3 -I -c '
+import sys; m = [int(x, 16) for x in sys.stdin.read().strip().split(":")]; m[0] ^= 2
+e = m[:3] + [0xff, 0xfe] + m[3:]; print("fe80::" + ":".join("%x" % (e[i] << 8 | e[i + 1]) for i in range(0, 8, 2)))')
+  ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n python3 -I - $p_ip 2001:db8:$vlan::250 40" > "$tmpd/cap-hr" 2>&1 <<'PY2' &
+import os, socket, sys, time
+v4, v6, secs = socket.inet_aton(sys.argv[1]), socket.inet_pton(socket.AF_INET6, sys.argv[2]), int(sys.argv[3])
+socks = []
+for p in os.listdir("/sys/class/net/vmbr0/brif"):
+    if p.startswith(("tap", "fw", "veth")): continue
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3)); s.bind((p, 0)); s.setblocking(False); socks.append(s)
+n4 = n6 = 0; end = time.time() + secs
+while time.time() < end:
+    for s in socks:
+        try:
+            while True:
+                f = s.recv(4096)
+                if f[12:14] == b"\x08\x00" and f[26:30] == v4: n4 += 1
+                if f[12:14] == b"\x86\xdd" and f[22:38] == v6: n6 += 1
+        except BlockingIOError:
+            pass
+    time.sleep(0.02)
+print("v4=%d" % n4); print("v6=%d" % n6)
+PY2
+  hr_pid=$!
+  sleep 3
+  h=$(on "$probe" "ip neigh flush dev eth0 >/dev/null 2>&1
+ip route add $hv4/32 dev eth0 2>/dev/null; ping -c2 -W2 $hv4 >/dev/null 2>&1
+ip route add 1.1.1.1/32 via $hv4 dev eth0 onlink 2>/dev/null
+curl -s -m4 -o /dev/null https://1.1.1.1
+ip -6 addr add 2001:db8:$vlan::250/64 dev eth0 nodad
+ping -6 -c2 -W2 ff02::1%eth0 >/dev/null 2>&1
+lls=\$( { echo $hll; ip -6 neigh show dev eth0 | awk '/^fe80/ && /lladdr/ {print \$1}'; } | sort -u)
+for ll in \$lls; do ip -6 route replace 2606:4700:4700::1111/128 via \$ll dev eth0; curl -6 -s -m3 -o /dev/null --interface 2001:db8:$vlan::250 https://[2606:4700:4700::1111]; done
+echo v6_next_hops=\$(echo \$lls | wc -w)
+ip route del 1.1.1.1/32 2>/dev/null; ip route del $hv4/32 dev eth0 2>/dev/null
+ip -6 route del 2606:4700:4700::1111/128 2>/dev/null; ip -6 addr del 2001:db8:$vlan::250/64 dev eth0
+echo cleaned=\$(ip -o addr show dev eth0 | grep -c 2001:db8)")
+  wait "$hr_pid" 2>/dev/null
+  echo "        link-local next hops tried: $(val "$h" v6_next_hops)"
+  record step6.host_router.v4_frames_at_uplink 0 "$(sed -n 's/^v4=//p' "$tmpd/cap-hr")"
+  record step6.host_router.v6_frames_at_uplink 0 "$(sed -n 's/^v6=//p' "$tmpd/cap-hr")"
+  record step6.host_router.probe_cleaned 0 "$(val "$h" cleaned)"
 }
 
 # --- step 7: fail-closed gateway -----------------------------------------------------

@@ -77,6 +77,8 @@ echo "addresses=\$(ip -o addr show dev \$b 2>/dev/null | awk '{print \$4}' | tr 
 echo "ipv6_disabled=\$(sysctl -n net.ipv6.conf.\$b.disable_ipv6 2>/dev/null)"
 echo "physical_ports=\$(ip -o link show master \$b 2>/dev/null | awk -F': ' '{print \$2}' | sed 's/@.*//' | grep -vE '^(vnet|tap|fwpr|veth)' | tr '\n' ' ' | sed 's/ \$//')"
 for v in $own $other; do echo "bridge_\$v=\$(ip link show \$v >/dev/null 2>&1 && echo up || echo missing)"; done
+# F-22: the host is not a router on guest networks.
+for v in \$b $own $other; do echo "router_\$v=\$(ip -o addr show dev \$v 2>/dev/null | wc -l)/\$(sysctl -n net.ipv6.conf.\$v.disable_ipv6 2>/dev/null)/\$(sysctl -n net.ipv4.conf.\$v.forwarding 2>/dev/null)"; done
 EOF
 )
 val() { printf '%s\n' "$host" | sed -n "s/^$1=//p"; }
@@ -85,6 +87,8 @@ record host.vmbr90_no_address "" "$(val addresses)"
 record host.vmbr90_ipv6_disabled 1 "$(val ipv6_disabled)"
 record host.vmbr90_no_physical_port "" "$(val physical_ports)"
 for v in $own $other; do record "host.bridge_$v" up "$(val "bridge_$v")"; done
+# addresses / IPv6 disabled / IPv4 forwarding
+for v in vmbr90 $own $other; do record "host.not_a_router_on_$v" "0/1/0" "$(val "router_$v")"; done
 
 if use_token tofu-tenant@pve; then
   record tenant.use_own_vnet yes "$(can_use "/sdn/zones/$zone/$own")"
