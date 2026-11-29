@@ -12,6 +12,7 @@
 #   bootstrap-pve-host.sh sdn               Guest trunk vmbr90, VLAN zone, tenant VNets, VNet ACLs
 #   bootstrap-pve-host.sh template          AlmaLinux 10 GenericCloud template (ASM-01), signed + verified
 #   bootstrap-pve-host.sh startup           Boot order of kit VMs from their tier-<name> tags (F-23)
+#   bootstrap-pve-host.sh rotate-tokens     Regenerate kit token secrets in place (token-rotation)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -26,7 +27,9 @@
 #                        tailscale serve domain on the host unreachable
 #   VM_STORAGE           tokens: storage for kit VM disks (SITE_*_VM_STORAGE)    required for tokens
 #   PROBE_VMID           tokens: probe VM id, default 8150 (site A) / 8250 (site B)
-#   TOKEN_DAYS           tokens: lifetime of new tokens, default 89 (policy max 90)
+#   TOKEN_DAYS           tokens, rotate-tokens: lifetime of new secrets, default 89 (policy max 90)
+#   ROTATE_WITHIN_DAYS   rotate-tokens: rotate tokens with at most this many days left (default 14)
+#   ROTATE_FORCE         rotate-tokens: 1 rotates every kit token regardless of expiry
 #   TEMPLATE_VMID        template: default 8190 (site A) / 8290 (site B)
 #   TEMPLATE_IMAGE       template: pin a dated GenericCloud file name; default: newest dated build
 #
@@ -63,6 +66,7 @@ usage: bootstrap-pve-host.sh <stage>
   sdn                vmbr90 guest trunk, VLAN zone cloudref, tenant VNets and their ACLs
   template           AlmaLinux 10 template from a signed, checksummed image (needs VM_STORAGE)
   startup            Startup order/up/down of kit VMs from their tier-<name> tags
+  rotate-tokens      New secret + expiry for kit tokens expiring within ROTATE_WITHIN_DAYS (14), ROTATE_FORCE=1: all
   status             Show what the stages have set up
 EOF
 }
@@ -437,30 +441,96 @@ for t in json.load(sys.stdin):
 else:
     print("missing")' "$TOKEN_ID"
 }
+KIT_TOKEN_USERS="tofu-tenant@pve tofu-platform@pve tofu-probe@pve"
+# pveum's JSON (add or modify --regenerate) on stdin -> the secret in a 0600 file for
+# fetch-tokens.sh: never in argv, never printed.
+store_secret() { # userid
+  install -d -m 700 "$TOKEN_DIR"
+  python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+v = d.get("value")
+if not v: sys.exit("no token value in the pveum output")
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write(v + "\n")' "$TOKEN_DIR/$1!$TOKEN_ID.secret"
+}
 ensure_token() { # userid comment
   local state expire
   state=$(token_state "$1")
   if [[ "$state" != "missing" ]]; then
     expire=${state% *}
     if (( expire > 0 && expire < $(date +%s) )); then
-      log WARN "$1!$TOKEN_ID expired $(date -d "@$expire" +%F); rotation is the token-rotation card"
+      log WARN "$1!$TOKEN_ID expired $(date -d "@$expire" +%F): run the rotate-tokens stage"
     else
       log INFO "$1!$TOKEN_ID exists (expires $(date -d "@$expire" +%F)); secret not regenerated"
     fi
     return 0
   fi
   expire=$(( $(date +%s) + TOKEN_DAYS * 86400 ))
-  install -d -m 700 "$TOKEN_DIR"
-  # The secret goes straight from pveum's JSON into a 0600 file: never in argv, never printed.
   pveum user token add "$1" "$TOKEN_ID" --privsep 1 --expire "$expire" --comment "$2" --output-format json \
-    | python3 -c '
-import json, os, sys
-d = json.load(sys.stdin)
-path = sys.argv[1]
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w") as f:
-    f.write(d["value"] + "\n")' "$TOKEN_DIR/$1!$TOKEN_ID.secret"
+    | store_secret "$1"
   log OK "token $1!$TOKEN_ID (privsep, expires $(date -d "@$expire" +%F)); secret waiting for fetch-tokens.sh"
+}
+
+# Expiry watch (token-rotation card): a daily timer logs to the journal (auth facility, so it
+# travels with the host audit stream to audit-sink-b once that exists) when a kit token has
+# TOKEN_WARN_DAYS or less left (warning) or has expired (crit).
+TOKEN_WARN_DAYS=14
+EXPIRY_BIN=/usr/local/sbin/cloud-ref-token-expiry
+ensure_expiry_watch() {
+  local tmp changed=0
+  tmp=$(mktemp)
+  cat > "$tmp" <<WATCH
+#!/bin/bash
+# cloud-ref token expiry watch (managed by bootstrap-pve-host.sh tokens stage).
+# WARN_DAYS overrides the threshold; DRILL=1 marks the log lines as a drill.
+set -u
+warn=\${WARN_DAYS:-$TOKEN_WARN_DAYS}; tag=\${DRILL:+"[drill] "}; now=\$(date +%s)
+for u in $KIT_TOKEN_USERS; do
+  exp=\$(pveum user token list "\$u" --output-format json 2>/dev/null | python3 -c '
+import json, sys
+print(next((t.get("expire", 0) for t in json.load(sys.stdin) if t["tokenid"] == "$TOKEN_ID"), -1))')
+  if [ "\$exp" -lt 0 ]; then echo "token=\$u!$TOKEN_ID state=missing"; continue; fi
+  days=\$(( (exp - now) / 86400 ))
+  if [ "\$exp" -le "\$now" ]; then state=expired; prio=auth.crit
+  elif [ "\$days" -le "\$warn" ]; then state=expiring; prio=auth.warning
+  else state=ok; prio=""; fi
+  echo "token=\$u!$TOKEN_ID days=\$days state=\$state"
+  [ -n "\$prio" ] && logger -t cloud-ref-token-expiry -p "\$prio" \
+    "\${tag}\$u!$TOKEN_ID \$state (\$days days left, expires \$(date -d "@\$exp" +%F)): run the rotate-tokens stage"
+done
+exit 0
+WATCH
+  if ! cmp -s "$tmp" "$EXPIRY_BIN" 2>/dev/null; then install -m 0755 "$tmp" "$EXPIRY_BIN"; changed=1; fi
+  cat > "$tmp" <<UNIT
+[Unit]
+Description=cloud-ref: warn about kit API tokens that expire within $TOKEN_WARN_DAYS days
+[Service]
+Type=oneshot
+ExecStart=$EXPIRY_BIN
+UNIT
+  if ! cmp -s "$tmp" /etc/systemd/system/cloud-ref-token-expiry.service 2>/dev/null; then
+    install -m 0644 "$tmp" /etc/systemd/system/cloud-ref-token-expiry.service; changed=1
+  fi
+  cat > "$tmp" <<UNIT
+[Unit]
+Description=cloud-ref: daily token expiry watch
+[Timer]
+OnCalendar=*-*-* 06:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+  if ! cmp -s "$tmp" /etc/systemd/system/cloud-ref-token-expiry.timer 2>/dev/null; then
+    install -m 0644 "$tmp" /etc/systemd/system/cloud-ref-token-expiry.timer; changed=1
+  fi
+  rm -f "$tmp"
+  (( changed )) && systemctl daemon-reload
+  systemctl enable --now cloud-ref-token-expiry.timer >/dev/null 2>&1
+  systemctl is-active --quiet cloud-ref-token-expiry.timer || die "cloud-ref-token-expiry.timer is not active"
+  (( changed )) && log OK "token expiry watch: daily, warns at $TOKEN_WARN_DAYS days ($EXPIRY_BIN)"
+  return 0
 }
 
 stage_tokens() {
@@ -529,6 +599,9 @@ stage_tokens() {
     fi
   done
 
+  ensure_expiry_watch
+  "$EXPIRY_BIN" | sed 's/^/     /'
+
   local pending
   pending=$(find "$TOKEN_DIR" -maxdepth 1 -type f -name '*.secret' 2>/dev/null | wc -l)
   cat <<NEXT
@@ -538,6 +611,57 @@ stage_tokens() {
 $pending secret(s) waiting on the host. From the workstation:
   lab/workstation/fetch-tokens.sh $site     (stores them in the login Keychain, deletes the host copy)
   lab/verify/tokens-check.sh $site
+NEXT
+}
+
+# --- rotate-tokens: new secret, new expiry, same token and ACLs (token-rotation card) ----
+# `pveum user token modify --regenerate` replaces the secret in place: the token ID, its
+# privsep flag and its ACLs stay, the old secret stops working at once. Rotates the kit
+# tokens that expire within ROTATE_WITHIN_DAYS (default TOKEN_WARN_DAYS), or all of them
+# with ROTATE_FORCE=1. Refuses while an earlier secret still waits for fetch-tokens.sh.
+token_acls() { # userid -> the token's ACL entries, sorted
+  pveum acl list --output-format json | python3 -c '
+import json, sys
+for a in sorted(json.load(sys.stdin), key=lambda a: (a["path"], a["roleid"])):
+    if a.get("type") == "token" and a.get("ugid") == sys.argv[1]:
+        print(a["path"], a["roleid"], a.get("propagate"))' "$1!$TOKEN_ID"
+}
+stage_rotate_tokens() {
+  require_root
+  require_pve
+  local within=${ROTATE_WITHIN_DAYS:-$TOKEN_WARN_DAYS} force=${ROTATE_FORCE:-0} u state exp days acl0 acl1 n=0
+  [[ "$within" =~ ^[0-9]+$ ]] || die "ROTATE_WITHIN_DAYS must be a number of days"
+  [[ "$TOKEN_DAYS" =~ ^[0-9]+$ ]] && (( TOKEN_DAYS >= 1 && TOKEN_DAYS <= TOKEN_MAX_DAYS )) \
+    || die "TOKEN_DAYS must be 1-$TOKEN_MAX_DAYS (got '$TOKEN_DAYS')"
+  for u in $KIT_TOKEN_USERS; do
+    [[ ! -e "$TOKEN_DIR/$u!$TOKEN_ID.secret" ]] \
+      || die "a secret for $u!$TOKEN_ID still waits on the host: run fetch-tokens.sh first"
+  done
+  for u in $KIT_TOKEN_USERS; do
+    state=$(token_state "$u")
+    [[ "$state" != missing ]] || die "$u!$TOKEN_ID does not exist: run the tokens stage"
+    exp=${state% *}
+    days=$(( (exp - $(date +%s)) / 86400 ))
+    if [[ "$force" != 1 ]] && (( exp > 0 && days > within )); then
+      log INFO "$u!$TOKEN_ID: $days days left, not rotated (threshold $within)"
+      continue
+    fi
+    acl0=$(token_acls "$u")
+    exp=$(( $(date +%s) + TOKEN_DAYS * 86400 ))
+    pveum user token modify "$u" "$TOKEN_ID" --regenerate 1 --expire "$exp" --output-format json | store_secret "$u"
+    state=$(token_state "$u")
+    [[ "${state% *}" == "$exp" && "${state#* }" == 1 ]] || die "$u!$TOKEN_ID: expiry/privsep not as set after rotation ($state)"
+    acl1=$(token_acls "$u")
+    [[ "$acl0" == "$acl1" ]] || die "$u!$TOKEN_ID: ACLs changed during rotation"
+    log OK "$u!$TOKEN_ID rotated: new secret, expires $(date -d "@$exp" +%F), $(printf '%s\n' "$acl1" | grep -c .) ACL(s) unchanged"
+    n=$((n + 1))
+  done
+  logger -t cloud-ref-token-rotation -p auth.notice "rotated $n kit token(s) on $(hostname -s)"
+  cat <<NEXT
+[OK] rotate-tokens done on $(hostname -s) ($(site_name)): $n token(s) rotated. The old secrets no longer work.
+From the workstation:
+  lab/workstation/fetch-tokens.sh $(site_name)     (Keychain update, new secret proven, host copy deleted)
+  lab/verify/tokens-check.sh $(site_name)
 NEXT
 }
 
@@ -918,6 +1042,7 @@ case "${1:-}" in
   sdn) stage_sdn ;;
   template) stage_template ;;
   startup) stage_startup ;;
+  rotate-tokens) stage_rotate_tokens ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

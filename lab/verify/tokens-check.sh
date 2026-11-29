@@ -152,6 +152,21 @@ for k in no_expiry no_privsep too_long; do
   record "policy.$k" refused "${v:-no answer}"
 done
 
+# Expiry (token-rotation card): the daily watch is running, and every kit token has more
+# than its warning window (14 days) left. Below that: run the rotate-tokens stage.
+exp=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "${sudo}bash -s" 2>/dev/null <<'EOF'
+echo "watch=$(systemctl is-active cloud-ref-token-expiry.timer)"
+/usr/local/sbin/cloud-ref-token-expiry 2>/dev/null
+EOF
+)
+record expiry.watch_timer active "$(printf '%s\n' "$exp" | sed -n 's/^watch=//p')"
+for u in tofu-tenant tofu-platform tofu-probe; do
+  line=$(printf '%s\n' "$exp" | grep "^token=$u@pve!")
+  d=$(printf '%s\n' "$line" | sed -n 's/.* days=\([-0-9]*\).*/\1/p')
+  echo "        $u: ${d:-?} days left"
+  record "expiry.${u#tofu-}" ok "$(printf '%s\n' "$line" | sed -n 's/.* state=//p')"
+done
+
 printf '{"test":"tokens-boundary","site":"%s","target":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' \
   "$site" "$host_ip" "$ts" "$checks" "$all_pass" > "$out"
 echo "    evidence: $out"
