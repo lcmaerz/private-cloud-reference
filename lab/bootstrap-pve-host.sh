@@ -11,6 +11,7 @@
 #   bootstrap-pve-host.sh tokens            Token policy, pools, roles, users, tokens, ACLs (INV-02)
 #   bootstrap-pve-host.sh sdn               Guest trunk vmbr90, VLAN zone, tenant VNets, VNet ACLs
 #   bootstrap-pve-host.sh template          AlmaLinux 10 GenericCloud template (ASM-01), signed + verified
+#   bootstrap-pve-host.sh startup           Boot order of kit VMs from their tier-<name> tags (F-23)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -61,6 +62,7 @@ usage: bootstrap-pve-host.sh <stage>
   tokens             Token policy, pools, roles, users, privsep tokens, ACLs (needs VM_STORAGE)
   sdn                vmbr90 guest trunk, VLAN zone cloudref, tenant VNets and their ACLs
   template           AlmaLinux 10 template from a signed, checksummed image (needs VM_STORAGE)
+  startup            Startup order/up/down of kit VMs from their tier-<name> tags
   status             Show what the stages have set up
 EOF
 }
@@ -861,6 +863,53 @@ stage_status() {
   firewall_note
 }
 
+# --- startup: boot order of kit VMs (section 6, F-23) -----------------------------------
+# PVE starts on_boot VMs by ascending order, waits `up` seconds after each and shuts down
+# in reverse, waiting at most `down` seconds per VM. Setting `startup` needs Sys.Modify on /,
+# which OpenTofu's tokens never get (INV-02): OpenTofu tags each VM tier-<name> and sets
+# on_boot; this stage owns the order. Only VMs tagged cloud-ref are touched. `up` is a floor,
+# not readiness: dependent services retry; lab/verify/startup-check.sh measures the edge
+# tier's real ready time against it.
+startup_tier() { # tier -> "order up down"
+  case "$1" in
+    edge)     echo "10 45 60" ;; # edge-gw-*: wg0, DNS, NTP, forward gate
+    platform) echo "20 20 60" ;; # ca, repo, obs, pbs
+    alloy)    echo "30 10 60" ;; # alloy-gw-*
+    tenant)   echo "40 0 60" ;;
+    *) return 1 ;;
+  esac
+}
+
+stage_startup() {
+  require_root
+  require_pve
+  local vmid tags tier spec want have o u d n=0
+  for vmid in $(qm list | awk 'NR > 1 {print $1}'); do
+    tags=$(qm config "$vmid" | sed -n 's/^tags: //p' | tr ';' ' ')
+    [[ " $tags " == *" cloud-ref "* ]] || continue
+    tier=$(printf '%s\n' $tags | sed -n 's/^tier-//p' | head -1)
+    if [[ -z "$tier" ]]; then
+      if qm config "$vmid" | grep -qx 'onboot: 1'; then log WARN "VM $vmid starts on boot but has no tier-<name> tag"; fi
+      continue
+    fi
+    spec=$(startup_tier "$tier") || die "VM $vmid: unknown tier '$tier'"
+    read -r o u d <<<"$spec"
+    want="order=$o,up=$u,down=$d"
+    have=$(qm config "$vmid" | sed -n 's/^startup: //p')
+    if [[ "$have" != "$want" ]]; then
+      qm set "$vmid" --startup "$want" >/dev/null
+      log OK "VM $vmid ($tier): startup $want${have:+ (was $have)}"
+    fi
+    [[ "$(qm config "$vmid" | sed -n 's/^startup: //p')" == "$want" ]] || die "VM $vmid: startup is not $want after setting it"
+    n=$((n + 1))
+  done
+  log OK "startup set on $n kit VM(s); non-kit VMs untouched"
+  qm list | awk 'NR > 1 {print $1}' | while read -r vmid; do
+    printf '  %-5s %-22s onboot=%s startup=%s\n' "$vmid" "$(qm config "$vmid" | sed -n 's/^name: //p')" \
+      "$(qm config "$vmid" | sed -n 's/^onboot: //p')" "$(qm config "$vmid" | sed -n 's/^startup: //p')"
+  done
+}
+
 case "${1:-}" in
   wg-oob) stage_wg_oob ;;
   firewall) stage_firewall ;;
@@ -868,6 +917,7 @@ case "${1:-}" in
   tokens) stage_tokens ;;
   sdn) stage_sdn ;;
   template) stage_template ;;
+  startup) stage_startup ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

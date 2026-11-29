@@ -133,6 +133,35 @@
           {% endfor %}
       notify: Restart chronyd
 
+    # Startup ordering (section 6): services retry instead of assuming order. unbound binds
+    # with ip-freebind and chrony on the wildcard, so neither waits for the VLAN addresses;
+    # if either dies anyway it comes back instead of staying down.
+    - name: Drop-in directories
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.service.d"
+        state: directory
+        mode: "0755"
+      loop: [unbound, chronyd]
+
+    - name: unbound and chronyd restart on failure
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.service.d/cloud-ref-retry.conf"
+        mode: "0644"
+        content: |
+          # Managed by edge-gw.yml: retry instead of assuming start order.
+          [Unit]
+          StartLimitIntervalSec=0
+          [Service]
+          Restart=on-failure
+          RestartSec=5s
+      loop: [unbound, chronyd]
+      register: retry_dropins
+
+    - name: Reload systemd for the retry drop-ins
+      when: retry_dropins.changed
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
     - name: Flush handlers before the firewall changes
       ansible.builtin.meta: flush_handlers
 

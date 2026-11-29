@@ -29,6 +29,12 @@ locals {
     vlan_id      = null
   }
 
+  # Startup tiers (section 6, F-23): each VM carries a tier-<name> tag; the host-admin
+  # `startup` stage (lab/bootstrap-pve-host.sh) turns it into PVE's startup order/up/down.
+  # Setting `startup` needs Sys.Modify on / (it orders the whole node's boot), which the
+  # OpenTofu tokens never get (INV-02), so OpenTofu sets only on_boot and the tag and
+  # ignores `startup`. The tier table lives in the stage.
+
   # IPAM: third octet = VLAN ID (section 5).
   tenant_a = {
     vlan    = 110
@@ -71,12 +77,17 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
   vm_id       = local.site_a_vmids.edge_gw_a
   name        = "edge-gw-a"
   description = "cloud-ref spike: Site A edge gateway (nftables, wg0, DNS, NTP)."
-  tags        = ["cloud-ref", "spike", "platform"]
+  tags        = ["cloud-ref", "spike", "platform", "tier-edge"]
   pool_id     = "cloud-ref-platform"
 
   started         = var.power_on
-  on_boot         = false
+  on_boot         = true
   stop_on_destroy = true
+
+  lifecycle {
+    # Set by the host-admin `startup` stage from the tier tag (F-23).
+    ignore_changes = [startup]
+  }
 
   clone {
     vm_id        = local.site_a_template_vmid
@@ -163,12 +174,17 @@ resource "proxmox_virtual_environment_vm" "tenant_a_app_01" {
   vm_id       = local.site_a_vmids.tenant_a_app_01
   name        = "tenant-a-app-01"
   description = "cloud-ref spike: tenant A (C3) workload."
-  tags        = ["cloud-ref", "spike", "tenant-a", "c3"]
+  tags        = ["cloud-ref", "spike", "tenant-a", "c3", "tier-tenant"]
   pool_id     = "cloud-ref"
 
   started         = var.power_on
-  on_boot         = false
+  on_boot         = true
   stop_on_destroy = true
+
+  lifecycle {
+    # Set by the host-admin `startup` stage from the tier tag (F-23).
+    ignore_changes = [startup]
+  }
 
   clone {
     vm_id        = local.site_a_template_vmid
