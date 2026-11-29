@@ -42,7 +42,7 @@ resource "proxmox_virtual_environment_firewall_rules" "allow" {
     for_each = var.rules
     content {
       type    = rule.value.type
-      action  = "ACCEPT"
+      action  = rule.value.action
       proto   = rule.value.proto
       dport   = rule.value.dport
       source  = rule.value.source

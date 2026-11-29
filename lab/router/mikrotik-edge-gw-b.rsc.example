@@ -1,0 +1,16 @@
+# RouterOS 7: wg0 to edge-gw-b on the Site B LAN (card site-b-base).
+# Placeholders: <PUBLIC_IP> the router's static public IPv4, <WG0_PORT> SITE_B_WG0_PORT
+# (public and edge-gw-b's listen port, kept equal; must not be in use on the router),
+# <EDGE_B_LAN_IP> edge-gw-b's
+# WAN address (SITE_B_EDGE_WAN_ADDR), <LAN_SUBNET> the Site B LAN. A filled-in copy
+# (lab/router/mikrotik-edge-gw-b.rsc) is gitignored (NG-04).
+#
+# dst-nat on the public address works from the internet and, with the hairpin rule, from
+# the LAN too, so the workstation keeps one endpoint wherever it is.
+/ip firewall nat
+add chain=dstnat dst-address=<PUBLIC_IP> protocol=udp dst-port=<WG0_PORT> \
+    action=dst-nat to-addresses=<EDGE_B_LAN_IP> to-ports=<WG0_PORT> \
+    comment="cloud-ref: wg0 to edge-gw-b"
+add chain=srcnat src-address=<LAN_SUBNET> dst-address=<EDGE_B_LAN_IP> protocol=udp dst-port=<WG0_PORT> \
+    action=masquerade comment="cloud-ref: wg0 hairpin from LAN to edge-gw-b"
+# Keep the LAN address out of the DHCP pool (or add a static lease for edge-gw-b's MAC).

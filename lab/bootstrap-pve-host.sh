@@ -735,6 +735,34 @@ IFACE
 
 sdn_get() { pvesh get "$1" --output-format json 2>/dev/null || echo '[]'; }
 
+# PVE writes SDN bridges to /etc/network/interfaces.d/sdn; ifupdown2 only reads it through a
+# `source` line, which some installs lack (Site B did, so its VNets never came up; F-24).
+# Added with the same guard as vmbr90, and only if the directory holds nothing but the
+# SDN file, so the line can't pull in anything else.
+ensure_sdn_source() {
+  grep -qE '^[[:space:]]*source(-directory)?[[:space:]]+/etc/network/interfaces\.d' "$NET_IF_FILE" && return 1
+  local extra before after backup
+  extra=$(find /etc/network/interfaces.d -mindepth 1 -maxdepth 1 ! -name sdn 2>/dev/null | tr '\n' ' ')
+  [[ -z "$extra" ]] || die "/etc/network/interfaces.d holds more than the SDN file ($extra): add the source line by hand"
+  [[ ! -e /etc/network/interfaces.new ]] \
+    || die "/etc/network/interfaces.new exists: apply or revert the pending network changes in the GUI first"
+  before=$(host_net_fingerprint)
+  backup="$NET_IF_FILE.cloud-ref-$(date -u +%Y%m%dT%H%M%SZ)-source"
+  cp -p "$NET_IF_FILE" "$backup"
+  printf '\nsource /etc/network/interfaces.d/*\n' >> "$NET_IF_FILE"
+  if ! ifreload -a; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "ifreload failed; restored $NET_IF_FILE from $backup"
+  fi
+  after=$(host_net_fingerprint)
+  if [[ "$before" != "$after" ]]; then
+    cp -p "$backup" "$NET_IF_FILE"; ifreload -a || true
+    die "host addresses or default routes changed during the reload; restored $NET_IF_FILE from $backup"
+  fi
+  log OK "added 'source /etc/network/interfaces.d/*' to $NET_IF_FILE (backup $backup); host addresses and routes unchanged"
+  return 0
+}
+
 # The host must not be a router on guest networks (RFC F-22). PVE creates the VNet bridges
 # with an IPv6 link-local address, and with the host's global forwarding on (an operator
 # environment may need it on vmbr0, F-18) a guest without its own firewall could use that
@@ -773,6 +801,7 @@ stage_sdn() {
   done
 
   ensure_guest_bridge && changed=1
+  ensure_sdn_source && changed=1
 
   # Zone
   local zone_bridge
@@ -818,6 +847,9 @@ for v in json.load(sys.stdin):
   done < <(sdn_vnets "$site")
   grant "/sdn/zones/localnetwork/$GUEST_BRIDGE" CloudRefNet tofu-platform@pve
 
+  while IFS=: read -r vnet tag alias acl; do
+    ip link show "$vnet" >/dev/null 2>&1 || die "vnet bridge $vnet is not up after the SDN apply (check the source line in $NET_IF_FILE and the SDN task log)"
+  done < <(sdn_vnets "$site")
   ensure_guest_net_sysctl "$site"
 
   # Actual state

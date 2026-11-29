@@ -32,6 +32,10 @@ table inet msp-edge {
     # Plane 2 transport and management: SSH only from the operator, only over wg0.
     iifname $WAN udp dport {{ wg0_port }} accept
     iifname "wg0" ip saddr $OPERATOR tcp dport 22 accept
+    # Plane 3: the other edge gateways, liveness only (nothing is forwarded between sites yet).
+{% for h in groups['role_edge_gw'] | default([]) if h != inventory_hostname %}
+    iifname "wg0" ip saddr {{ hostvars[h].cloud_ref.address }} icmp type echo-request limit rate 10/second accept
+{% endfor %}
 
     # Per VLAN: DNS and NTP on the gateway address, pinned to interface and source subnet.
 {% for v in edge_vlans %}

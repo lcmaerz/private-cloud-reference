@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # edge-nft-check.sh: active check of edge-gw.yml (card edge-nft).
 #
-#   lab/verify/edge-nft-check.sh site-a
+#   lab/verify/edge-nft-check.sh site-a|site-b
 #
 # On the gateway (over wg0): msp-edge loaded, forward gate active with ip_forward=1,
 # rollback timer gone, flush watchdog running, VLAN subinterfaces addressed, trunk address-free, unbound on every
@@ -15,7 +15,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
   site-a) gw=edge-gw-a; tenant=tenant-a-app-01; vlans="101 110 120"; tvlan=110 ;;
-  *) echo "usage: $0 site-a" >&2; exit 2 ;;
+  # No tenant VM on Site B yet (tenant-a-dr-01 is v0.2): gateway half only.
+  site-b) gw=edge-gw-b; tenant=""; vlans="201 210"; tvlan=210 ;;
+  *) echo "usage: $0 site-a|site-b" >&2; exit 2 ;;
 esac
 site=$1
 cd "$repo"
@@ -64,6 +66,7 @@ for v in $vlans; do
   record "gw.vlan$v.dns_listening" 1 "$(val "$g" "dns$v")"
 done
 
+if [ -n "$tenant" ]; then
 # DNS is queried at the gateway directly: getent would answer the VM's own name from
 # /etc/hosts (cloud-init writes it there).
 t=$(on "$tenant" "echo reached=yes;
@@ -95,6 +98,12 @@ record tenant.dns_no_recursion refused "$(val "$t" internet)"
 # there (NXDOMAIN, same answer as for any made-up name), so nothing about it leaks.
 record tenant.dns_no_other_tenant rcode3 "$(val "$t" other_tenant)"
 record tenant.ntp_on_gateway answers "$(val "$t" ntp)"
+fi
+
+# Plane 3: the other site's gateway answers on wg0 (liveness only; nothing is forwarded).
+peer=$(case $gw in edge-gw-a) echo 10.90.254.2 ;; *) echo 10.90.254.1 ;; esac)
+p=$(on "$gw" "echo inter_site=\$(ping -c3 -W2 $peer >/dev/null 2>&1 && echo answers || echo silent)")
+record gw.inter_site_wg0_peer answers "$(val "$p" inter_site)"
 
 printf '{"test":"edge-nft","site":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' "$site" "$ts" "$checks" "$all_pass" > "$out"
 echo "    evidence: $repo/$out"

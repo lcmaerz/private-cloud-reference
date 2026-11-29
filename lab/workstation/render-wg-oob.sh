@@ -70,22 +70,28 @@ done
 # runs one tunnel at a time, so wg0 peers join this one with the same workstation key.
 # /24 addresses let macOS pick 10.90.254.10 as source towards the edge gateways.
 addresses="10.90.253.10/32"
-edge_pub="$here/keys/edge-gw-a.wg0.pub"
-if [ -s "$edge_pub" ] && [ -n "${SITE_A_EDGE_WAN_ADDR:-}" ]; then
+# name, wg0 address, endpoint (edge-gw-a: its own public IPv4; edge-gw-b: Site B's public
+# IPv4, which the router forwards to it, with the hairpin rule for when the workstation is
+# on the Site B LAN).
+for e in "edge-gw-a 10.90.254.1 ${SITE_A_WG0_PORT:-51820} ${SITE_A_EDGE_WAN_ADDR%/*}" \
+         "edge-gw-b 10.90.254.2 ${SITE_B_WG0_PORT:-51820} ${SITE_B_WG_ENDPOINT%:*}"; do
+  set -- $e
+  name=$1; ip=$2; port=$3; host=${4:-}
+  edge_pub="$here/keys/$name.wg0.pub"
+  [ -s "$edge_pub" ] && [ -n "$host" ] || continue
   epub=$(tr -d '[:space:]' < "$edge_pub")
-  if printf '%s' "$epub" | grep -Eq '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$'; then
-    addresses="10.90.253.10/24, 10.90.254.10/24"
-    echo "edge-gw-a (wg0): $epub"
-    peers="$peers
+  printf '%s' "$epub" | grep -Eq '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$' || { echo "skipping $name: bad key in $edge_pub" >&2; continue; }
+  addresses="10.90.253.10/24, 10.90.254.10/24"
+  echo "$name (wg0): $epub"
+  peers="$peers
 [Peer]
-# edge-gw-a (Plane 2, wg0)
+# $name (Plane 2, wg0)
 PublicKey = $epub
-Endpoint = ${SITE_A_EDGE_WAN_ADDR%/*}:51820
-AllowedIPs = 10.90.254.1/32
+Endpoint = $host:$port
+AllowedIPs = $ip/32
 PersistentKeepalive = 25
 "
-  fi
-fi
+done
 
 umask 077
 cat > "$out" <<EOF

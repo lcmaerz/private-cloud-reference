@@ -18,7 +18,7 @@
   vars:
     wan_if: eth0
     trunk_if: eth1
-    wg0_port: 51820
+    wg0_port: "{{ cloud_ref.wg0_port | default(51820) }}"
     operator_wg0_ip: 10.90.254.10
     nft_rollback_secs: 180
     flush_watchdog_secs: 10

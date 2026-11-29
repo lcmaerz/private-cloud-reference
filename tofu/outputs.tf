@@ -10,6 +10,9 @@
 #   address     where Ansible connects
 #   jump        name of the host to ProxyJump through, or null (edge gateways: reached on wg0)
 #   vm_id       PVE VMID
+#   wg0_port      edge gateways only: wg0 listen port (= the public port; additive, still schema 1)
+#   wg0_endpoint  edge gateways only: host:port where the other wg0 peers reach it (additive
+#                 field, still schema 1; public addresses live in the encrypted state only)
 
 locals {
   topology_contract = {
@@ -23,6 +26,21 @@ locals {
         address    = "10.90.254.1" # wg0, Plane 2 (section 5)
         jump       = null
         vm_id      = proxmox_virtual_environment_vm.edge_gw_a.vm_id
+        wg0_port   = var.site_a_wg0_port
+        # Own bridged public IPv4.
+        wg0_endpoint = "${split("/", var.site_a_edge_wan_address)[0]}:${var.site_a_wg0_port}"
+      }
+      (proxmox_virtual_environment_vm.edge_gw_b.name) = {
+        site       = "b"
+        role       = "edge_gw"
+        tenant     = null
+        data_class = null
+        address    = "10.90.254.2"
+        jump       = null
+        vm_id      = proxmox_virtual_environment_vm.edge_gw_b.vm_id
+        wg0_port   = var.site_b_wg0_port
+        # Behind the Site B router: its public address, the same port forwarded.
+        wg0_endpoint = "${var.site_b_public_ip}:${var.site_b_wg0_port}"
       }
       (proxmox_virtual_environment_vm.tenant_a_app_01.name) = {
         site       = "a"

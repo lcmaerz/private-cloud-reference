@@ -162,7 +162,7 @@ module "edge_gw_a_wan_firewall" {
   addresses     = [split("/", var.site_a_edge_wan_address)[0]]
   output_policy = "ACCEPT"
   rules = concat(
-    [{ type = "in", proto = "udp", dport = "51820", comment = "wg0 (Plane 2)" }],
+    [{ type = "in", proto = "udp", dport = tostring(var.site_a_wg0_port), comment = "wg0 (Plane 2)" }],
     var.edge_day0_ssh ? [{ type = "in", proto = "tcp", dport = "22", source = var.operator_public_ip, comment = "TEMPORARY Day-0 SSH from the operator (edge_day0_ssh)" }] : [],
   )
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # edge-day0-check.sh: active check after edge-bootstrap (Day-0 closed, wg0 is the path in).
 #
-#   lab/verify/edge-day0-check.sh site-a
+#   lab/verify/edge-day0-check.sh site-a|site-b
 #
 # From the workstation: SSH to the WAN address is closed; SSH over wg0 (bound to
 # 10.90.254.10) works. On the gateway, over wg0: forwarding off unless the forward gate is
@@ -14,8 +14,9 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
-  site-a) wg0=10.90.254.1; vmid=8101; addr_var=SITE_A_EDGE_WAN_ADDR; ssh_var=SITE_A_SSH ;;
-  *) echo "usage: $0 site-a" >&2; exit 2 ;;
+  site-a) wg0=10.90.254.1; vmid=8101; addr_var=SITE_A_EDGE_WAN_ADDR; ssh_var=SITE_A_SSH; port_var=SITE_A_WG0_PORT ;;
+  site-b) wg0=10.90.254.2; vmid=8201; addr_var=SITE_B_EDGE_WAN_ADDR; ssh_var=SITE_B_SSH; port_var=SITE_B_WG0_PORT ;;
+  *) echo "usage: $0 site-a|site-b" >&2; exit 2 ;;
 esac
 site=$1
 set -a
@@ -23,10 +24,12 @@ set -a
 . "$repo/.env"
 set +a
 eval "wan=\${$addr_var:-}"; wan=${wan%/*}
+eval "port=\${$port_var:-51820}"
 eval "host=\${$ssh_var:-}"
 sudo="sudo -n "
 [ "${host%@*}" = "root" ] && sudo=""
 
+tmpf=$(mktemp); trap 'rm -f "$tmpf"' EXIT
 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$repo/evidence"
@@ -67,7 +70,7 @@ want_fwd=0
 record gw.ip_forward "$want_fwd" "$(val ip_forward)"
 record gw.rp_filter 1 "$(val rp_filter)"
 record gw.ipv6_forwarding 0 "$(val ipv6_forwarding)"
-record gw.wg0_listen_port 51820 "$(val wg0_port)"
+record gw.wg0_listen_port "$port" "$(val wg0_port)"
 record gw.wg0_operator_peer 1 "$(val wg0_operator_peer)"
 record gw.msp_edge_table loaded "$(val msp_edge)"
 record gw.no_wan_ssh_rule 0 "$(val wan_ssh_rules)"
@@ -75,7 +78,56 @@ record gw.input_policy drop "$(val input_policy)"
 record gw.forward_policy drop "$(val forward_policy)"
 
 rules=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "${sudo}sed -n '/^\[RULES\]/,\$p' /etc/pve/firewall/$vmid.fw" 2>/dev/null | grep -E '^(IN|OUT) ' | sed 's/ #.*//')
-record hv.wan_rules "IN ACCEPT -i net0 -p udp -dport 51820" "$rules"
+record hv.wan_rules_in "IN ACCEPT -i net0 -p udp -dport $port" "$(printf '%s\n' "$rules" | grep '^IN ')"
+
+if [ "$site" = site-b ]; then
+  # edge-gw-b's WAN is the operator's LAN: outbound it may reach only the router there.
+  eval "gw_lan=\${SITE_B_EDGE_WAN_GW:-}"
+  record hv.wan_rules_out "OUT ACCEPT -i net0 -dest $gw_lan|OUT DROP -i net0 -dest 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10" \
+    "$(printf '%s\n' "$rules" | grep '^OUT ' | tr '\n' '|' | sed 's/|$//')"
+  # Active: edge-gw-b tries the workstation and the PVE host on the LAN; the host counts
+  # frames from edge-gw-b's address on its physical uplink port. Control: the router.
+  lan_host=$(ssh -o BatchMode=yes "$host" "ip -4 -o addr show dev vmbr0 | awk '{print \$4}' | cut -d/ -f1")
+  ssh -o BatchMode=yes "$host" "${sudo}python3 -I - $wan $gw_lan 25" > "$tmpf" 2>&1 <<'PY2' &
+import os, socket, sys, time
+src, gw, secs = socket.inet_aton(sys.argv[1]), socket.inet_aton(sys.argv[2]), int(sys.argv[3])
+socks = []
+for p in os.listdir("/sys/class/net/vmbr0/brif"):
+    if p.startswith(("tap", "fw", "veth")): continue
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3)); s.bind((p, 0)); s.setblocking(False); socks.append(s)
+to_gw = to_lan = 0; end = time.time() + secs
+while time.time() < end:
+    for s in socks:
+        try:
+            while True:
+                f = s.recv(4096)
+                if f[12:14] != b"\x08\x00" or f[26:30] != src: continue
+                d = f[30:34]
+                if d == gw: to_gw += 1
+                elif d[:3] == src[:3]: to_lan += 1
+        except BlockingIOError:
+            pass
+    time.sleep(0.02)
+print("to_gw=%d" % to_gw); print("to_lan=%d" % to_lan)
+PY2
+  sn=$!
+  sleep 3
+  a=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -b 10.90.254.10 "ops@$wg0" 'bash -s' 2>/dev/null <<EOF
+echo gw_ping=\$(ping -c2 -W2 $gw_lan >/dev/null 2>&1 && echo answers || echo silent)
+echo ws=\$(ping -c2 -W2 ${OPERATOR_LAN_IP:-192.0.2.1} >/dev/null 2>&1 && echo answers || echo silent)
+echo pve=\$(timeout 4 bash -c "</dev/tcp/$lan_host/22" 2>/dev/null && echo open || echo blocked)
+echo internet=\$(curl -s -m6 -o /dev/null https://1.1.1.1 && echo yes || echo no)
+EOF
+)
+  wait "$sn"
+  v() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+  record lan.router_reachable answers "$(v "$a" gw_ping)"
+  record lan.workstation_unreachable silent "$(v "$a" ws)"
+  record lan.pve_host_unreachable blocked "$(v "$a" pve)"
+  record lan.internet_reachable yes "$(v "$a" internet)"
+  record lan.control_frames_to_router_seen yes "$([ "$(v "$(cat "$tmpf")" to_gw)" -gt 0 ] 2>/dev/null && echo yes || echo no)"
+  record lan.no_frames_to_other_lan_hosts 0 "$(v "$(cat "$tmpf")" to_lan)"
+fi
 
 printf '{"test":"edge-day0","site":"%s","timestamp":"%s","checks":[%s],"pass":%s}\n' "$site" "$ts" "$checks" "$all_pass" > "$out"
 echo "    evidence: $out"

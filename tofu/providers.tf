@@ -19,3 +19,17 @@ provider "proxmox" {
   api_token = var.site_a_platform_token
   insecure  = true
 }
+
+provider "proxmox" {
+  alias     = "site_b_tenant"
+  endpoint  = "https://10.90.253.2:8006/"
+  api_token = var.site_b_tenant_token
+  insecure  = true
+}
+
+provider "proxmox" {
+  alias     = "site_b_platform"
+  endpoint  = "https://10.90.253.2:8006/"
+  api_token = var.site_b_platform_token
+  insecure  = true
+}

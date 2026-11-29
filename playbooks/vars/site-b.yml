@@ -1,0 +1,6 @@
+# Site B VLANs on edge-gw-b's trunk (eth1). IPAM: third octet = VLAN ID, gateway .1.
+# role: platform | tenant | dmz. No VLAN gets any forwarding yet (INV-05). 202 (DMZ) is on
+# the trunk but not configured until v0.2.
+edge_vlans:
+  - { id: 201, role: platform, name: platform }
+  - { id: 210, role: tenant, name: tenant-a-dr, tenant: a }

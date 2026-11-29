@@ -1,11 +1,12 @@
 # bootstrap-edge.yml: Day-0 for an edge gateway (RFC-001 section 5, card edge-bootstrap).
 #
-#   lab/edge-day0.sh site-a          (runs this over the temporary Day-0 SSH path)
+#   lab/edge-day0.sh site-a|site-b   (runs this over the temporary Day-0 SSH path)
 #
 # Brings the gateway to the point where Ansible reaches it over wg0 (Plane 2):
 #   - forwarding off and rp_filter strict before anything else (fail-closed while unconfigured)
 #   - wireguard-tools, nftables, chrony; chrony on NTS upstreams
-#   - wg0 key generated on the gateway; wg0 = 10.90.254.x/24, udp/51820, operator peer .10
+#   - wg0 key generated on the gateway; wg0 = 10.90.254.x/24 on udp/<contract wg0_port>, operator peer .10,
+#     and every other edge gateway whose key it has handed over (inter-site, Plane 3)
 #   - Day-0 input filter (table inet msp-edge): wg0 transport, SSH from the operator on wg0,
 #     and SSH on eth0 only from day0_ssh_source while that is set. Loaded with a rollback
 #     timer that flushes the ruleset unless the new SSH connection succeeds.
@@ -16,7 +17,8 @@
   gather_facts: true
   vars:
     wg0_address: "10.90.254.{{ (cloud_ref.site == 'a') | ternary(1, 2) }}"
-    wg0_port: 51820
+    # Per site from the contract (SITE_*_WG0_PORT in .env); 51820 is only the ASM-02 default.
+    wg0_port: "{{ cloud_ref.wg0_port | default(51820) }}"
     operator_wg0_ip: 10.90.254.10
     operator_wg_pubkey: "{{ lookup('env', 'OPERATOR_WG_PUBKEY') }}"
     day0_ssh_source: "{{ lookup('env', 'DAY0_SSH_SOURCE') }}"
@@ -107,6 +109,18 @@
           # operator workstation
           PublicKey = {{ operator_wg_pubkey }}
           AllowedIPs = {{ operator_wg0_ip }}/32
+          {% for h in groups['role_edge_gw'] | default([]) if h != inventory_hostname %}
+          {%   set kf = playbook_dir ~ '/../lab/workstation/keys/' ~ h ~ '.wg0.pub' %}
+          {%   if kf is file and hostvars[h].cloud_ref.wg0_endpoint is defined %}
+
+          [Peer]
+          # {{ h }} (Plane 3, inter-site): its key as handed over by its own run
+          PublicKey = {{ lookup('ansible.builtin.file', kf) | trim }}
+          AllowedIPs = {{ hostvars[h].cloud_ref.address }}/32
+          Endpoint = {{ hostvars[h].cloud_ref.wg0_endpoint }}
+          PersistentKeepalive = 25
+          {%   endif %}
+          {% endfor %}
       register: wg0_conf
 
     - name: wg0 up
@@ -196,7 +210,9 @@
         [ "$(wg show wg0 listen-port)" = "{{ wg0_port }}" ]
         wg show wg0 peers | grep -qx '{{ operator_wg_pubkey }}'
         nft list table inet msp-edge >/dev/null
-        {% if not edge_full_config %}[ "$(sysctl -n net.ipv4.ip_forward)" = "0" ]{% endif %}
+        {% if not edge_full_config %}
+        [ "$(sysctl -n net.ipv4.ip_forward)" = "0" ]
+        {% endif %}
         [ "$(sysctl -n net.ipv4.conf.all.rp_filter)" = "1" ]
       args:
         executable: /bin/bash

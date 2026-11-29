@@ -10,7 +10,10 @@
 #   tofu/run.sh <any tofu command>
 #
 # From .env:      SITE_A_NODE, SITE_A_VM_STORAGE, SITE_A_EDGE_WAN_ADDR, SITE_A_EDGE_WAN_GW,
-#                 OPERATOR_PUBLIC_IP (NG-04: not in Git)
+#                 OPERATOR_PUBLIC_IP, SITE_B_NODE, SITE_B_VM_STORAGE, SITE_B_EDGE_WAN_ADDR,
+#                 SITE_B_EDGE_WAN_GW, SITE_B_WG_ENDPOINT (its address), OPERATOR_LAN_IP,
+#                 SITE_A_WG0_PORT / SITE_B_WG0_PORT (default 51820)
+#                 (NG-04: not in Git)
 #                 VM_SSH_PUBKEY_FILE (default ~/.ssh/cloud-ref_ed25519.pub)
 # From Keychain:  cloud-ref-pve   site-a/tofu-tenant@pve!cloud-ref, site-a/tofu-platform@pve!cloud-ref
 #                 cloud-ref-tofu  state-passphrase
@@ -54,6 +57,8 @@ need() { # name value
 }
 need SITE_A_NODE "${SITE_A_NODE:-}"
 need SITE_A_VM_STORAGE "${SITE_A_VM_STORAGE:-}"
+need SITE_B_NODE "${SITE_B_NODE:-}"
+need SITE_B_VM_STORAGE "${SITE_B_VM_STORAGE:-}"
 
 TF_VAR_state_passphrase=$(kc cloud-ref-tofu state-passphrase || true)
 need "Keychain cloud-ref-tofu/state-passphrase (run: tofu/run.sh init-passphrase)" "$TF_VAR_state_passphrase"
@@ -63,6 +68,12 @@ TF_VAR_site_a_tenant_token="tofu-tenant@pve!cloud-ref=$s"
 s=$(kc cloud-ref-pve 'site-a/tofu-platform@pve!cloud-ref' || true)
 need "Keychain site-a platform token (lab/workstation/fetch-tokens.sh site-a)" "$s"
 TF_VAR_site_a_platform_token="tofu-platform@pve!cloud-ref=$s"
+s=$(kc cloud-ref-pve 'site-b/tofu-tenant@pve!cloud-ref' || true)
+need "Keychain site-b tenant token (lab/workstation/fetch-tokens.sh site-b)" "$s"
+TF_VAR_site_b_tenant_token="tofu-tenant@pve!cloud-ref=$s"
+s=$(kc cloud-ref-pve 'site-b/tofu-platform@pve!cloud-ref' || true)
+need "Keychain site-b platform token (lab/workstation/fetch-tokens.sh site-b)" "$s"
+TF_VAR_site_b_platform_token="tofu-platform@pve!cloud-ref=$s"
 s=""
 if [ -n "$missing" ]; then
   echo "missing:$missing" >&2
@@ -87,9 +98,20 @@ TF_VAR_site_a_vm_storage=$SITE_A_VM_STORAGE
 TF_VAR_site_a_edge_wan_address=${SITE_A_EDGE_WAN_ADDR:-}
 TF_VAR_site_a_edge_wan_gateway=${SITE_A_EDGE_WAN_GW:-}
 TF_VAR_operator_public_ip=${OPERATOR_PUBLIC_IP:-}
+TF_VAR_site_b_node=$SITE_B_NODE
+TF_VAR_site_b_vm_storage=$SITE_B_VM_STORAGE
+TF_VAR_site_b_edge_wan_address=${SITE_B_EDGE_WAN_ADDR:-}
+TF_VAR_site_b_edge_wan_gateway=${SITE_B_EDGE_WAN_GW:-}
+TF_VAR_site_b_public_ip=$(printf '%s' "${SITE_B_WG_ENDPOINT:-}" | cut -d: -f1)
+TF_VAR_operator_lan_ip=${OPERATOR_LAN_IP:-}
+TF_VAR_site_a_wg0_port=${SITE_A_WG0_PORT:-51820}
+TF_VAR_site_b_wg0_port=${SITE_B_WG0_PORT:-51820}
 export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_platform_token \
   TF_VAR_site_a_node TF_VAR_site_a_vm_storage TF_VAR_site_a_edge_wan_address \
-  TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip
+  TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip \
+  TF_VAR_site_b_tenant_token TF_VAR_site_b_platform_token TF_VAR_site_b_node \
+  TF_VAR_site_b_vm_storage TF_VAR_site_b_edge_wan_address TF_VAR_site_b_edge_wan_gateway \
+  TF_VAR_site_b_public_ip TF_VAR_operator_lan_ip TF_VAR_site_a_wg0_port TF_VAR_site_b_wg0_port
 
 if [ "${1:-}" = "up" ]; then
   shift

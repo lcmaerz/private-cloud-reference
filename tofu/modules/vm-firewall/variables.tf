@@ -24,15 +24,21 @@ variable "instance" {
 }
 
 variable "rules" {
-  description = "Allow rules. Everything else is dropped by the input/output policies."
+  description = "Rules in order (first match wins). Allow rules by default; action = \"DROP\" carves exceptions out of a permissive policy. Everything not matched follows the input/output policies."
   type = list(object({
-    type    = string # in | out
-    proto   = string # tcp | udp | icmp
+    type    = string                     # in | out
+    action  = optional(string, "ACCEPT") # ACCEPT | DROP
+    proto   = optional(string)           # tcp | udp | icmp; null = any
     dport   = optional(string)
     source  = optional(string)
     dest    = optional(string)
     comment = string
   }))
+
+  validation {
+    condition     = alltrue([for r in var.rules : contains(["ACCEPT", "DROP"], r.action)])
+    error_message = "rule action must be ACCEPT or DROP."
+  }
 }
 
 variable "input_policy" {
