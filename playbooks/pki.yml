@@ -11,8 +11,17 @@
 #   whose key stays encrypted on the CA.
 # Play 2 (role_edge_gw, role_ca): root in the system trust store; a host certificate (key
 #   generated on the host, one-time 5-minute token minted on the site's own CA); hourly
-#   renewal timer, renewing at 2/3 of the lifetime against the site's CA (each site renews
-#   locally: S-02). Expired certificates are not renewable: reenroll card.
+#   renewal timer, renewing once less than 6 days are left (so about daily: an outage of the
+#   site's CA up to 6 days costs nothing) against the site's CA (each site renews locally:
+#   S-02). Renewal failures log at warning, at crit with less than 24 h left or once the
+#   certificate has expired (step-ca never renews an expired certificate).
+#
+# Re-enrolment (card reenroll): an expired or invalid certificate is re-issued by the next run
+# of this playbook (new key, one-time token from the site CA over the Ansible SSH path, which
+# does not depend on the PKI). To re-key a host whose certificate is still valid (suspected key
+# compromise), force it; the previous certificate is then revoked on the CA, so it can no
+# longer be renewed:
+#   ansible-playbook playbooks/pki.yml --limit <host> -e reenroll=true
 - name: Site CAs
   hosts: role_ca
   become: true
@@ -286,16 +295,31 @@
         mode: "0700"
 
     - name: Does a valid host certificate exist?
+      # Valid = chains to the root and more than an hour left. Renewal is the timer's job; this
+      # only (re-)enrols a host without a usable certificate, or every host with reenroll=true.
       ansible.builtin.shell: |
-        [ -s {{ tls }}/host.crt ] && /usr/bin/step-cli certificate verify {{ tls }}/host.crt \
-          --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt >/dev/null 2>&1 \
-          && ! /usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt >/dev/null 2>&1 \
-          && echo valid || echo missing
+        if [ -s {{ tls }}/host.crt ] && /usr/bin/step-cli certificate verify {{ tls }}/host.crt \
+             --roots /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt >/dev/null 2>&1; then
+          serial=$(/usr/bin/step-cli certificate inspect {{ tls }}/host.crt --format json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["serial_number"])')
+          if /usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt --expires-in 1h >/dev/null 2>&1; then
+            echo "missing $serial"
+          else
+            echo "valid $serial"
+          fi
+        else
+          echo "missing -"
+        fi
       register: have
       changed_when: false
 
+    - name: Enrol?
+      ansible.builtin.set_fact:
+        enrol: "{{ have.stdout.split()[0] == 'missing' or (reenroll | default(false) | bool) }}"
+        old_serial: "{{ have.stdout.split()[1] if have.stdout.split()[0] == 'valid' else '' }}"
+
     - name: One-time token from the site's CA (5 minutes, for exactly these SANs)
-      when: have.stdout == 'missing'
+      when: enrol
       delegate_to: "{{ ca_host }}"
       ansible.builtin.shell: |
         /usr/bin/step-cli ca token {{ fqdn }} {% for s in sans %}--san {{ s }} {% endfor %}\
@@ -306,23 +330,72 @@
       no_log: true
 
     - name: Host key generated here, certificate from the site's CA
-      when: have.stdout == 'missing'
+      when: enrol
       ansible.builtin.shell: |
         set -eu
         umask 077
         # The token arrives on stdin and sits in the argv of step for this one request only:
         # it is single-use, valid 5 minutes and bound to exactly these SANs.
         t=$(cat)
-        /usr/bin/step-cli ca certificate {{ fqdn }} {{ tls }}/host.crt {{ tls }}/host.key \
+        # New key and certificate next to the old ones; swapped in only once issued.
+        /usr/bin/step-cli ca certificate {{ fqdn }} {{ tls }}/host.crt.new {{ tls }}/host.key.new \
           --token "$t" \
           --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt --force >/dev/null
         t=
+        mv -f {{ tls }}/host.key.new {{ tls }}/host.key
+        mv -f {{ tls }}/host.crt.new {{ tls }}/host.crt
+        logger -t cloud-ref-cert -p auth.notice "host certificate enrolled{{ ' (re-key, previous serial ' ~ old_serial ~ ' to be revoked)' if old_serial else '' }}"
       args:
         stdin: "{{ token.stdout }}"
       no_log: true
       changed_when: true
 
-    - name: Renewal (hourly check, renews at 2/3 of the lifetime against the site's CA)
+    - name: Revoke the replaced certificate on the site's CA (it could still be renewed otherwise)
+      when: enrol and old_serial | length > 0
+      delegate_to: "{{ ca_host }}"
+      ansible.builtin.shell: |
+        set -eu
+        o="--ca-url {{ ca_url }} --root /etc/step-ca/certs/root_ca.crt"
+        t=$(/usr/bin/step-cli ca token {{ old_serial }} --revoke --provisioner cloud-ref-ansible \
+          --provisioner-password-file /etc/step-ca/secrets/provisioner-password $o --not-after 5m)
+        /usr/bin/step-cli ca revoke {{ old_serial }} --token "$t" --reason "re-enrolled {{ inventory_hostname }}" $o
+      changed_when: true
+
+    - name: Renewal script (expiry-aware logging; renews with less than 6 days left)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-cert-renew
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by pki.yml (cards pki-split, reenroll). Run hourly by cloud-ref-cert-renew.timer.
+          # Renews the host certificate against the site CA once less than 6 days are left, so a
+          # certificate is never more than about a day old when the CA becomes unreachable: an
+          # outage of up to 6 days costs nothing. An expired certificate cannot be renewed
+          # (step-ca refuses it): the host must be re-enrolled from the workstation.
+          c={{ tls }}/host.crt; k={{ tls }}/host.key
+          r=/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt
+          ca=${CLOUD_REF_CA_URL:-{{ ca_url }}}   # override only for the failure drill (reenroll-check.sh)
+          t=cloud-ref-cert
+          fix="re-enrol from the workstation: ansible-playbook playbooks/pki.yml --limit {{ inventory_hostname }}"
+          if ! /usr/bin/step-cli certificate verify "$c" --roots "$r" >/dev/null 2>&1; then
+            logger -t $t -p auth.crit "host certificate expired or invalid, renewal impossible; $fix"
+            exit 1
+          fi
+          /usr/bin/step-cli certificate needs-renewal "$c" --expires-in "${CLOUD_REF_RENEW_WITHIN:-144h}" >/dev/null 2>&1 || exit 0
+          if /usr/bin/step-cli ca renew --force --ca-url "$ca" --root "$r" "$c" "$k" >/dev/null 2>&1; then
+            logger -t $t -p auth.info "host certificate renewed"
+            exit 0
+          fi
+          end=$(date -d "$(openssl x509 -in "$c" -noout -enddate | cut -d= -f2)" +%s)
+          left=$(( (end - $(date +%s)) / 3600 ))
+          if [ "$left" -lt 24 ]; then
+            logger -t $t -p auth.crit "host certificate renewal failed against $ca, ${left} h left; after expiry: $fix"
+          else
+            logger -t $t -p auth.warning "host certificate renewal failed against $ca, ${left} h left"
+          fi
+          exit 1
+
+    - name: Renewal (hourly check)
       ansible.builtin.copy:
         dest: "/etc/systemd/system/cloud-ref-cert-renew.{{ item.unit }}"
         mode: "0644"
@@ -332,11 +405,10 @@
           content: |
             # Managed by pki.yml
             [Unit]
-            Description=cloud-ref: renew the host certificate at 2/3 of its lifetime (site CA {{ ca_url }})
+            Description=cloud-ref: renew the host certificate with less than 6 days left (site CA {{ ca_url }})
             [Service]
             Type=oneshot
-            ExecCondition=/bin/sh -c '/usr/bin/step-cli certificate needs-renewal {{ tls }}/host.crt'
-            ExecStart=/usr/bin/step-cli ca renew --force --ca-url {{ ca_url }} --root /etc/pki/ca-trust/source/anchors/cloud-ref-root.crt {{ tls }}/host.crt {{ tls }}/host.key
+            ExecStart=/usr/local/sbin/cloud-ref-cert-renew
         - unit: timer
           content: |
             # Managed by pki.yml

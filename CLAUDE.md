@@ -314,13 +314,16 @@ COMPLETE`, UUIDs, 32-char hex request/trace IDs.
 
 ### PKI
 Offline root → step-ca intermediates **ca-a** and **ca-b** (each site renews locally, so a Site A
-outage doesn't expire Site B on day 7). 7-day leaves renewed at 2/3 life. As built 2026-11-29:
+outage doesn't expire Site B on day 7). 7-day leaves renewed daily (< 6 d left, F-43). As built 2026-11-29:
 root only on the workstation (`~/Library/Application Support/cloud-ref/pki/`, encrypted,
 passphrase Keychain `cloud-ref-pki / root-passphrase`; **back it up offline**); intermediates 1 y,
 pathlen 0, critical name constraints (DNS `msp.internal`, own site's IPs); step-ca x509 policy
 per site from the inventory (re-run `pki.yml` after adding hosts); platform host certs in
-`/etc/cloud-ref/tls/` with hourly renewal. Still to come: Nginx issuer pinning per CN, tenant
-enrolment, `reenroll` for outages > 7 days, intermediate renewal before 1 year.
+`/etc/cloud-ref/tls/` with an hourly check that renews below 6 days left (warning on failure, crit
+below 24 h and once expired). Re-enrolment: `pki.yml` re-enrols any host without a valid
+certificate (step-ca never renews an expired one); `--limit <host> -e reenroll=true` re-keys a
+valid one and revokes the old serial. Still to come: Nginx issuer pinning per CN, tenant
+enrolment, intermediate renewal before 1 year.
 
 ### Patching
 `repo-sync-a` → one-way → `repo-serve-a`; tenants use `gpgcheck=1` + `repo_gpgcheck=1` and pin
@@ -460,6 +463,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/workstation/pki-root.sh` | Offline root: `init` (EC P-256, 10 y, encrypted, passphrase generated into the Keychain), `sign site-a\|site-b <csr> <crt>` (intermediate from a fixed template), `cert`. |
 | `playbooks/pki.yml` | CAs: verified step-ca/step-cli RPMs pushed (no egress; `disablerepo: *`), key and passwords generated on the CA, CSR signed by the root on the workstation, JWK provisioner, `ca.json` with per-site policy and 7-day cap, `step-ca` on 443. Platform hosts: root trust, host certificate from a one-time token, hourly renewal timer. Idempotent. |
 | `lab/verify/pki-check.sh` | 57 checks with `--drill`: root offline, intermediate constraints, per-site policy refusals, host certificates and renewal, S-02 drill (ca-a down). |
+| `lab/verify/reenroll-check.sh` | 31 checks, `[host]` (default edge-gw-a): renewal threshold, renewal failure logged with hours left, a 5-minute certificate expires (unit fails, crit, CA refuses renewal), `pki.yml` re-enrols it, `-e reenroll=true` re-keys and the old certificate's renewal is refused as revoked. |
 | `tofu/repo.tf` | `repo-sync-a` 8113 and `repo-serve-a` 8111 (VLAN 101, platform). Firewalls: sync out 443 anywhere + SSH to serve; serve in 80 from Site A ranges + SSH from gateway and sync. Tenant and ca-a firewalls allow out 80 to `.11`. |
 | `playbooks/vars/site-a.yml` exceptions | `edge_wan_egress` (repo-sync-a 443, masqueraded, counter `repo_sync_wan`), `edge_internal_flows` (VLAN 110/120 → repo-serve-a:80, counters `vlan1x0_to_repo`), `edge_dns_recursive` (repo-sync-a). The only forwarding the gateway does. |
 | `playbooks/repo.yml` | Package list from the clients; repo-sync-a: HTTPS mirrors, tools, mirror key and push key generated there, `cloud-ref-repo sync\|promote\|push\|status`, daily timer; repo-serve-a: push account bound to `cloud-ref-repo-receive` (signature check, atomic swap), nginx from its own snapshot, GET only; clients: mirror as the only repo, both checks, freshness timer. |
@@ -604,6 +608,13 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   name-constraint criticality). `dnf` with local RPMs still wants repo metadata without
   `disablerepo: "*"` (no egress). Ansible free-form `shell` breaks on an apostrophe in a comment.
 - The PKI working files (`lab/workstation/pki/`: pushed RPMs, CSRs) are gitignored.
+
+**Lab findings (reenroll, 2026-11-29):**
+- RFC F-43: renewing at 2/3 of 7 days left only 56 h of CA-outage tolerance; renewal now
+  starts below 6 days. `step ca renew` on a revoked certificate only says "unauthorized"; the
+  CA's log names `certificate has been revoked`. step-ca's minimum leaf is 5 minutes (drill).
+- `step ca revoke` has no provisioner flags: it takes a revoke token (`step ca token <serial>
+  --revoke`). Re-run `pki.yml` after adding inventory hosts (policy lists the names).
 
 **Lab findings (pbs-keys, 2026-11-29):**
 - pbs-b serves tenant namespaces; Site A backs up tenant-a-app-01 daily at 02:30 to
