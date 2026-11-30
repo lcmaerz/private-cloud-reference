@@ -18,6 +18,8 @@ edge_internal_flows:
   - { name: vlan120_to_ca, from_vlan: 120, src: 10.90.120.0/24, to_vlan: 101, dst: 10.90.101.12, proto: tcp, port: 443 }
   - { name: vlan110_to_sec, from_vlan: 110, src: 10.90.110.0/24, to_vlan: 101, dst: 10.90.101.10, proto: tcp, port: 43181 }
   - { name: vlan120_to_sec, from_vlan: 120, src: 10.90.120.0/24, to_vlan: 101, dst: 10.90.101.10, proto: tcp, port: 43182 }
+  - { name: vlan110_to_app, from_vlan: 110, src: 10.90.110.0/24, to_vlan: 101, dst: 10.90.101.10, proto: tcp, port: 43171 }
+  - { name: vlan120_to_app, from_vlan: 120, src: 10.90.120.0/24, to_vlan: 101, dst: 10.90.101.10, proto: tcp, port: 43172 }
   - { name: vlan110_to_repo, from_vlan: 110, src: 10.90.110.0/24, to_vlan: 101, dst: 10.90.101.11, proto: tcp, port: 80 }
   - { name: vlan120_to_repo, from_vlan: 120, src: 10.90.120.0/24, to_vlan: 101, dst: 10.90.101.11, proto: tcp, port: 80 }
 # Hosts that may resolve internet names through the gateway (all others: msp.internal only).

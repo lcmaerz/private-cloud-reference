@@ -39,13 +39,15 @@
     # intermediate's name constraints).
     site_names: >-
       {{ groups['site_' ~ site] | map('regex_replace', '$', '.msp.internal') | list + pipeline_names }}
-    # alloy-gw-a's per-tenant write-pipeline client certificates (card sec-receivers).
+    # alloy-gw-a's per-tenant write-pipeline client certificates (security and app logs).
     pipeline_names: >-
       {%- set out = [] -%}
       {%- for g in groups['role_alloy_gw'] | default([]) if hostvars[g].cloud_ref.site == site -%}
       {%-   for h in groups['role_app'] | default([]) if hostvars[h].cloud_ref.site == site -%}
-      {%-     set n = 'sec-tenant-' ~ hostvars[h].cloud_ref.tenant ~ '.' ~ g ~ '.msp.internal' -%}
-      {%-     if n not in out %}{% set _ = out.append(n) %}{% endif -%}
+      {%-     for k in ['sec', 'app'] -%}
+      {%-       set n = k ~ '-tenant-' ~ hostvars[h].cloud_ref.tenant ~ '.' ~ g ~ '.msp.internal' -%}
+      {%-       if n not in out %}{% set _ = out.append(n) %}{% endif -%}
+      {%-     endfor -%}
       {%-   endfor -%}
       {%- endfor -%}
       {{ out }}
@@ -262,8 +264,8 @@
   # Every host the site CAs serve. A host certificate (host.crt, key 0600 root) on all of
   # them; hosts running Alloy add certificates readable by the alloy group: tenant agents a
   # client certificate, alloy-gw-a its receivers' server certificate plus one client
-  # certificate per tenant write pipeline (sec-tenant-<t>.alloy-gw-a.msp.internal, which
-  # obs-core-b's Nginx maps to one Loki OrgID). obs-core-b's Nginx uses its host certificate.
+  # certificate per tenant write pipeline (sec-/app-tenant-<t>.alloy-gw-a.msp.internal, each
+  # of which obs-core-b's Nginx maps to one Loki OrgID). obs-core-b's Nginx uses its host certificate.
   hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core
   become: true
   gather_facts: false
@@ -290,8 +292,10 @@
     pipeline_certs: >-
       {%- set out = [] -%}
       {%- for t in site_tenants -%}
-      {%-   set n = 'sec-tenant-' ~ t ~ '.' ~ fqdn -%}
-      {%-   set _ = out.append({'file': 'sec-tenant-' ~ t, 'name': n, 'sans': [n], 'group': 'alloy'}) -%}
+      {%-   for k in ['sec', 'app'] -%}
+      {%-     set n = k ~ '-tenant-' ~ t ~ '.' ~ fqdn -%}
+      {%-     set _ = out.append({'file': k ~ '-tenant-' ~ t, 'name': n, 'sans': [n], 'group': 'alloy'}) -%}
+      {%-   endfor -%}
       {%- endfor -%}
       {{ out }}
   tasks:

@@ -1,0 +1,46 @@
+# Managed by obs.yml (card v03-v05). Loki ruler rules for OrgID {{ org.orgid }} ({{ org.kind }} pipeline,
+# tenant {{ org.tenant }}). Alerts carry only alert name, severity, site, tenant and a runbook URL:
+# nothing from the log lines goes into labels or annotations (paging template).
+groups:
+{% if org.kind == 'app' %}
+  - name: pii-scrubbing
+    interval: 15s
+    rules:
+      # Any raw IBAN, AHV or card number in stored app logs means a line got past the allowlist
+      # and the regex corpus (or bypassed the gateway): the same patterns, unredacted.
+      - alert: PIIScrubbingBypassDetected
+        expr: |
+          sum(count_over_time({stream=~".+"} |~ `{{ pii_regex }}` [5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          site: "{{ org.site }}"
+          tenant: "{{ org.tenant }}"
+        annotations:
+          runbook_url: https://runbooks.msp.internal/pii-scrubbing-bypass
+{% else %}
+  - name: detection-canary
+    interval: 15s
+    rules:
+      # V-05: tests the path from the tenant VM to Alertmanager, not detection quality.
+      - alert: CanaryYaraHit
+        expr: |
+          sum(count_over_time({stream="security"} |= "cloud_ref_canary" [1m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          site: "{{ org.site }}"
+          tenant: "{{ org.tenant }}"
+        annotations:
+          runbook_url: https://runbooks.msp.internal/detection-canary
+      - alert: CanaryAuditWatch
+        expr: |
+          sum(count_over_time({stream="security"} |= `key="cloud-ref-canary"` [1m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          site: "{{ org.site }}"
+          tenant: "{{ org.tenant }}"
+        annotations:
+          runbook_url: https://runbooks.msp.internal/detection-canary
+{% endif %}

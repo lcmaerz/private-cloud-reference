@@ -1,4 +1,4 @@
-// Managed by obs.yml (card sec-receivers). Tenant agent: security events only (auditd and the
+// Managed by obs.yml (cards sec-receivers, v03-v05). Tenant agent: security events (auditd and the
 // yara scan results) over mTLS to this tenant's own receiver port on alloy-gw-a. Labels set
 // here are dropped at the gateway; tenant and class are decided by the port.
 local.file_match "sec" {
@@ -28,6 +28,34 @@ otelcol.exporter.otlp "sec" {
       key_file             = "/etc/cloud-ref/tls/alloy.key"
       server_name          = "alloy-gw-a.msp.internal"
       reload_interval      = "1h"
+    }
+  }
+}
+
+// Application logs (card v03-v05): the tenant app's journal entries (SYSLOG_IDENTIFIER
+// cloud-ref-app) to this tenant's app-log port. Scrubbing and the C3/C4 allowlist run on the
+// gateway, where the tenant cannot switch them off.
+loki.source.journal "app" {
+  matches    = "SYSLOG_IDENTIFIER=cloud-ref-app"
+  max_age    = "1h"
+  forward_to = [otelcol.receiver.loki.app.receiver]
+}
+
+otelcol.receiver.loki "app" {
+  output {
+    logs = [otelcol.exporter.otlp.app.input]
+  }
+}
+
+otelcol.exporter.otlp "app" {
+  client {
+    endpoint = "{{ alloy_gw_ip }}:{{ app_port }}"
+    tls {
+      ca_file         = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      cert_file       = "/etc/cloud-ref/tls/alloy.crt"
+      key_file        = "/etc/cloud-ref/tls/alloy.key"
+      server_name     = "alloy-gw-a.msp.internal"
+      reload_interval = "1h"
     }
   }
 }

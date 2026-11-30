@@ -6,8 +6,10 @@
 locals {
   alloy_gw_a = { vmid = local.site_a_vmids.alloy_gw_a, ip = "10.90.101.10", gw = "10.90.101.1" }
   obs_core_b = { vmid = local.site_b_vmids.obs_core_b, ip = "10.90.201.10", gw = "10.90.201.1" }
-  # Security receiver port per tenant on alloy-gw-a (section 6); edge-gw-a pins VLAN -> port.
+  # Receiver ports per tenant on alloy-gw-a (section 6); edge-gw-a pins VLAN -> port.
+  # 4318x: security pipeline (auditd, yara); 4317x: application logs.
   sec_ports = { a = { port = 43181, net = "10.90.110.0/24" }, b = { port = 43182, net = "10.90.120.0/24" } }
+  app_ports = { a = { port = 43171, net = "10.90.110.0/24" }, b = { port = 43172, net = "10.90.120.0/24" } }
 }
 
 resource "proxmox_virtual_environment_vm" "alloy_gw_a" {
@@ -85,6 +87,7 @@ module "alloy_gw_a_firewall" {
   addresses = [local.alloy_gw_a.ip]
   rules = concat(
     [for t, p in local.sec_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "security receiver tenant ${t}: its VLAN only" }],
+    [for t, p in local.app_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "app-log receiver tenant ${t}: its VLAN only" }],
     [
       { type = "in", proto = "tcp", dport = "22", source = local.alloy_gw_a.gw, comment = "SSH via edge-gw-a (Ansible jump)" },
       { type = "out", proto = "tcp", dport = "443", dest = local.obs_core_b.ip, comment = "push to obs-core-b (over wg0)" },

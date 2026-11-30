@@ -1,4 +1,4 @@
-# Managed by obs.yml (card sec-receivers). Single-binary Loki on loopback only: the only way in
+# Managed by obs.yml (cards sec-receivers, v03-v05). Single-binary Loki on loopback only: the only way in
 # is obs-core-b's Nginx, which sets X-Scope-OrgID from the client certificate (R-04).
 auth_enabled: true
 
@@ -42,10 +42,33 @@ limits_config:
   discover_service_name: []
   discover_log_levels: false
 
+  # V-03: deletion requests (POST /loki/api/v1/delete on loopback) filter queries at once and
+  # are removed from chunks by the compactor.
+  deletion_mode: filter-and-delete
+
 compactor:
   working_directory: /var/lib/loki/compactor
   retention_enabled: true
   delete_request_store: filesystem
+  # Lab: requests become final after 1 minute, the compactor runs every minute (V-03 asserts
+  # the deletion with a retry loop).
+  delete_request_cancel_period: 1m
+  compaction_interval: 1m
+
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /etc/loki/rules
+  rule_path: /var/lib/loki/rules-temp
+  alertmanager_url: http://127.0.0.1:9093
+  evaluation_interval: 15s
+  poll_interval: 15s
+  # Rule listing on loopback (the actual-state check); Nginx passes nothing but pushes.
+  enable_api: true
+  ring:
+    kvstore:
+      store: inmemory
 
 analytics:
   reporting_enabled: false

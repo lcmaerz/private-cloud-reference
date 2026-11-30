@@ -304,7 +304,14 @@ have no order and start after the kit, about 45 s later than before (operator OK
   `stream=security` from the port, unwraps the line, drops hex audit fields, runs
   `config/scrub/patterns.json`, writes with `sec-tenant-<t>` cert to obs-core-b over `wg0`.
   Loki (loopback, `auth_enabled`, 31 d) via Nginx (issuer pinned to ca-a, CN → OrgID
-  `security-tenant-<t>`, push only). App-log pipeline (4317x, allowlist): with V-03.
+  `security-tenant-<t>`, push only).
+- App logs + alerting (2026-11-29, card v03-v05): synthetic tenant app (`cloud-ref-app` in the
+  journal) → agent → 4317x; gateway sets `stream=app`, C3/C4 rebuilt from the allowlist
+  (`stage.json` drop_malformed + `dict | toJson` template), corpus for all; OrgID
+  `app-tenant-<t>`. Loki ruler (15 s): `PIIScrubbingBypassDetected` (corpus as one alternation),
+  `CanaryAuditWatch`/`CanaryYaraHit`. Alertmanager (EPEL `prometheus-alertmanager`, loopback) →
+  local pager sink (`cloud-ref-pager` in obs-core-b's journal; paging fields only). Deletion
+  filter-and-delete, cancel 1 m, compactor 1 m. Prometheus/Grafana/dead-man: separate card.
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -488,6 +495,8 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/pki.yml` + `tasks/step-cert.yml` | Play 2 serves every host (edge, CA, app, alloy_gw, obs_core): `host` cert, plus `alloy` cert (group alloy) on tenants and alloy-gw-a, plus `sec-tenant-<t>` write certs on alloy-gw-a (names added to ca-a's policy). One renewal script/timer for every cert in `/etc/cloud-ref/tls/`. |
 | `playbooks/obs.yml` (+ `templates/loki.yaml.j2`, `nginx-obs.conf.j2`, `alloy-gw.alloy.j2`, `alloy-agent.alloy.j2`) | Loki + Nginx on obs-core-b, per-tenant pipelines on alloy-gw-a, auditd/yara/Alloy on the tenants (see Observability). Idempotent. |
 | `lab/verify/sec-receivers-check.sh` (+ `sec-query.py`) | 44 checks: marked events from both tenants under their own OrgID only, gateway labels, IBAN/PAN/AHV/hex redacted and no raw value anywhere, yara and audit canary arrive; proxy: forged OrgID ignored, reads/labels/ready/GET 403, no cert 400, non-pipeline and ca-b certs 403, Loki port closed, ca-b refuses a pipeline name; receivers: own port only, no client cert refused, agent cert accepted, agent limits. |
+| `lab/verify/v03-check.sh` (+ `v03-query.py`) | V-03, 26 checks: allowlist (A, C3), regex + all corpus negatives (B, C2), isolation, app cert 403 for query/labels/delete/rules, bypass push pages `PIIScrubbingBypassDetected` (A only, paging fields only), deletion via API with retry loop, other lines kept, alert resolves. |
+| `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
 | `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
 | `tofu/spike-site-b.tf` | `edge-gw-b` 8201 (platform, `tier-edge`) from template 8290: WAN `vmbr0` on the Site B LAN (`SITE_B_EDGE_WAN_ADDR`, router forwards `SITE_B_WG0_PORT`), trunk `vmbr90` `201;202;210`. WAN NIC firewall: in only the `wg0` port (+ Day-0 SSH from `OPERATOR_LAN_IP` while `edge_b_day0_ssh`); out the LAN gateway, DROP all private ranges, then public (F-25). Site B providers `site_b_tenant`/`site_b_platform` on `10.90.253.2`. The contract carries `wg0_port`/`wg0_endpoint` per edge gateway (additive, schema 1). |
@@ -629,6 +638,13 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   name-constraint criticality). `dnf` with local RPMs still wants repo metadata without
   `disablerepo: "*"` (no egress). Ansible free-form `shell` breaks on an apostrophe in a comment.
 - The PKI working files (`lab/workstation/pki/`: pushed RPMs, CSRs) are gitignored.
+
+**Lab findings (v03-v05, 2026-11-29):**
+- Alertmanager comes from EPEL as `prometheus-alertmanager` (args in `/etc/default/...`, config
+  `/etc/prometheus/alertmanager.yml`). Listing ruler rules needs `ruler.enable_api` (loopback).
+- Deletion with 1 m cancel period + 1 m compactor took 85-204 s: drills must retry.
+- Two corpus negatives embed a test value inside a longer hex ID on purpose; raw-value checks
+  exclude them. Test 2's capture excludes the tenant's permitted flows (mirror, CA, receivers).
 
 **Lab findings (sec-receivers, 2026-11-29):**
 - RFC F-44: `wg syncconf` / `systemctl reload wg-quick@wg0` with our key-less `wg0.conf` removed the

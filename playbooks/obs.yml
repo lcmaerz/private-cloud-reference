@@ -1,39 +1,153 @@
-# obs.yml: security log path (card sec-receivers; section 6 observability, R-02, R-04).
+# obs.yml: security and application log paths, ruler and alerting (cards sec-receivers,
+# v03-v05; section 6 observability, R-02, R-04, V-03, V-05).
 #
 #   ansible-playbook playbooks/obs.yml          after pki.yml (certificates) and repo.yml (packages)
 #
 # obs-core-b (Site B): Loki on loopback with auth_enabled; Nginx on 443 is the only listener:
 #   mTLS (client certificates chaining to the cloud-ref root, issuer pinned to ca-a's
 #   intermediate), the client certificate's CN maps to exactly one X-Scope-OrgID
-#   (security-tenant-<t>), push endpoint only, everything else 403.
+#   (security-tenant-<t>, app-tenant-<t>), push endpoint only, everything else 403. Loki's
+#   ruler (rules per OrgID: PIIScrubbingBypassDetected on app logs, the detection canaries on
+#   security events) alerts Alertmanager on loopback, whose only receiver is the local pager
+#   sink (alert name, severity, site, tenant, runbook URL to the journal). Deletion API on
+#   loopback (V-03).
 # alloy-gw-a (Site A): one pipeline per tenant: OTLP/gRPC receiver with mTLS on the tenant's
 #   own port (43181 tenant A, 43182 tenant B; edge-gw-a pins each tenant VLAN to its port),
 #   agent labels dropped, tenant_id/data_class/stream set from the port, rate limit, hex audit
 #   fields dropped, the regex corpus (config/scrub/patterns.json), then loki.write to
 #   obs-core-b over wg0 with that tenant's own client certificate.
+#   Plus one app-log pipeline per tenant on 43171/43172: C3/C4 tenants' lines pass the field
+#   allowlist (timestamp, level, service, event_code, request_id; non-JSON dropped), then the
+#   regex corpus for every tenant.
 # Tenant VMs: auditd rules (execve by logged-in users, identity files, /tmp/canary), audit
 #   log readable by the alloy group; yara rule set and a 15-second scan of /tmp writing JSON
-#   lines; Alloy agent (MemoryMax=192M, CPUQuota=15%) shipping both to its receiver.
+#   lines; a synthetic tenant app (JSON lines to the journal as cloud-ref-app); Alloy agent
+#   (MemoryMax=192M, CPUQuota=15%) shipping both streams to their receivers.
 - name: Loki and the write-only proxy (obs-core-b)
   hosts: role_obs_core
   become: true
   gather_facts: false
   vars:
     loki_retention: 744h   # 31 days
+    # The corpus patterns as one RE2 alternation for the ruler (raw values in stored lines).
+    pii_regex: >-
+      {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns
+         | map(attribute='expression') | map('regex_replace', '^', '(?:') | map('regex_replace', '$', ')') | join('|') }}
     obs_pipelines: >-
       {%- set out = [] -%}
       {%- for g in groups['role_alloy_gw'] | default([]) -%}
       {%-   for t in groups['role_app'] | default([]) | map('extract', hostvars, ['cloud_ref'])
                     | selectattr('site', 'eq', hostvars[g].cloud_ref.site) | map(attribute='tenant') | unique | sort -%}
-      {%-     set _ = out.append({'cn': 'sec-tenant-' ~ t ~ '.' ~ g ~ '.msp.internal', 'orgid': 'security-tenant-' ~ t}) -%}
+      {%-     set _ = out.append({'cn': 'sec-tenant-' ~ t ~ '.' ~ g ~ '.msp.internal', 'orgid': 'security-tenant-' ~ t, 'kind': 'sec', 'tenant': t, 'site': hostvars[g].cloud_ref.site}) -%}
+      {%-     set _ = out.append({'cn': 'app-tenant-' ~ t ~ '.' ~ g ~ '.msp.internal', 'orgid': 'app-tenant-' ~ t, 'kind': 'app', 'tenant': t, 'site': hostvars[g].cloud_ref.site}) -%}
       {%-   endfor -%}
       {%- endfor -%}
       {{ out }}
   tasks:
-    - name: Loki and Nginx (from the mirror)
+    - name: Loki, Nginx and Alertmanager (from the mirror)
       ansible.builtin.dnf:
-        name: [loki, nginx]
+        name: [loki, nginx, alertmanager]
         state: present
+
+    - name: Ruler rule directories (one per OrgID)
+      ansible.builtin.file:
+        path: "/etc/loki/rules/{{ item.orgid }}"
+        state: directory
+        owner: root
+        group: loki
+        mode: "0750"
+      loop: "{{ obs_pipelines }}"
+      loop_control:
+        label: "{{ item.orgid }}"
+
+    - name: Ruler rules
+      ansible.builtin.template:
+        src: loki-rules.yaml.j2
+        dest: "/etc/loki/rules/{{ org.orgid }}/cloud-ref.yaml"
+        owner: root
+        group: loki
+        mode: "0640"
+      loop: "{{ obs_pipelines }}"
+      loop_control:
+        loop_var: org
+        label: "{{ org.orgid }}"
+      notify: Restart loki
+
+    - name: Alertmanager config
+      ansible.builtin.template:
+        src: alertmanager.yml.j2
+        dest: /etc/prometheus/alertmanager.yml
+        owner: root
+        group: prometheus
+        mode: "0640"
+      notify: Restart alertmanager
+
+    - name: Alertmanager state directory
+      ansible.builtin.file:
+        path: /var/lib/alertmanager
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0750"
+
+    - name: Alertmanager on loopback, no cluster port
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-alertmanager
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          ARGS='--config.file=/etc/prometheus/alertmanager.yml --storage.path=/var/lib/alertmanager --web.listen-address=127.0.0.1:9093 --cluster.listen-address='
+      notify: Restart alertmanager
+
+    - name: Pager sink (logs only the paging fields)
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/cloud-ref-pager-sink
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3 -I
+          # Managed by obs.yml. Alertmanager's webhook receiver on 127.0.0.1:9099: one journal
+          # line per alert with the paging template's fields only (alert name, severity, site,
+          # tenant, runbook URL), never the rest of the payload.
+          import json, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          FIELDS = ("alertname", "severity", "site", "tenant")
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", 0))
+                  try:
+                      d = json.loads(self.rfile.read(n))
+                      for a in d.get("alerts", []):
+                          l = a.get("labels", {})
+                          rec = {k: l.get(k, "") for k in FIELDS}
+                          rec["status"] = a.get("status", "")
+                          rec["runbook_url"] = a.get("annotations", {}).get("runbook_url", "")
+                          rec["starts_at"] = a.get("startsAt", "")
+                          print("page " + json.dumps(rec, sort_keys=True), flush=True)
+                      self.send_response(200)
+                  except Exception as e:
+                      print("bad payload: %s" % type(e).__name__, file=sys.stderr, flush=True)
+                      self.send_response(400)
+                  self.end_headers()
+              def log_message(self, *a):
+                  pass
+          HTTPServer(("127.0.0.1", 9099), H).serve_forever()
+
+    - name: Pager sink unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloud-ref-pager-sink.service
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          [Unit]
+          Description=cloud-ref: local pager sink for Alertmanager (loopback)
+          [Service]
+          ExecStart=/usr/local/sbin/cloud-ref-pager-sink
+          SyslogIdentifier=cloud-ref-pager
+          DynamicUser=yes
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      register: sinkunit
 
     - name: Loki config
       ansible.builtin.template:
@@ -89,12 +203,13 @@
       register: selx
       changed_when: selx.stdout | trim == '1'
 
-    - name: Loki and Nginx running
+    - name: Loki, Nginx, Alertmanager and the pager sink running
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         enabled: true
         state: started
-      loop: [loki, nginx]
+        daemon_reload: "{{ sinkunit.changed }}"
+      loop: [loki, nginx, prometheus-alertmanager, cloud-ref-pager-sink]
 
     - name: Flush handlers
       ansible.builtin.meta: flush_handlers
@@ -107,6 +222,13 @@
         # Listeners: Loki only on loopback (no memberlist), Nginx only on the VLAN address :443.
         ss -Hltnp | grep '"loki"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
         [ "$(ss -Hltnp | grep '"nginx"' | awk '{print $4}' | sort -u)" = "{{ cloud_ref.address }}:443" ]
+        # Alertmanager and the sink: loopback only, ruler rules loaded for every OrgID.
+        ss -Hltnp | grep -E '"(prometheus-ale|alertmanager|python3)"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:9093/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:9093/-/ready >/dev/null
+        {% for o in obs_pipelines %}
+        curl -fs -H 'X-Scope-OrgID: {{ o.orgid }}' http://127.0.0.1:3100/prometheus/api/v1/rules | grep -q '"name":"{{ 'pii-scrubbing' if o.kind == 'app' else 'detection-canary' }}"'
+        {% endfor %}
       changed_when: false
 
   handlers:
@@ -117,24 +239,33 @@
     - name: Reload nginx
       ansible.builtin.shell: nginx -t && systemctl reload nginx
       changed_when: true
+    - name: Restart alertmanager
+      ansible.builtin.systemd_service:
+        name: prometheus-alertmanager
+        state: restarted
 
-- name: Per-tenant security receivers (alloy-gw-a)
+- name: Per-tenant security and app-log receivers (alloy-gw-a)
   hosts: role_alloy_gw
   become: true
   gather_facts: false
   vars:
     obs_core_ip: "{{ hostvars[groups['role_obs_core'][0]].cloud_ref.address }}"
     scrub_patterns: "{{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns }}"
-    sec_ports: { a: 43181, b: 43182 }
+    ports: { sec: { a: 43181, b: 43182 }, app: { a: 43171, b: 43172 } }
+    # C3/C4 application logs keep only these fields (section 6).
+    app_allowlist: [timestamp, level, service, event_code, request_id]
     gw_pipelines: >-
       {%- set out = [] -%}
+      {%- set seen = [] -%}
       {%- for h in groups['role_app'] | default([]) if hostvars[h].cloud_ref.site == cloud_ref.site -%}
       {%-   set c = hostvars[h].cloud_ref -%}
-      {%-   if c.tenant not in (out | map(attribute='tenant') | list) -%}
-      {%-     set _ = out.append({'tenant': c.tenant, 'data_class': c.data_class, 'port': sec_ports[c.tenant], 'orgid': 'security-tenant-' ~ c.tenant}) -%}
+      {%-   if c.tenant not in seen -%}
+      {%-     set _ = seen.append(c.tenant) -%}
+      {%-     set _ = out.append({'id': 'sec_' ~ c.tenant, 'kind': 'sec', 'stream': 'security', 'tenant': c.tenant, 'data_class': c.data_class, 'port': ports.sec[c.tenant], 'orgid': 'security-tenant-' ~ c.tenant}) -%}
+      {%-     set _ = out.append({'id': 'app_' ~ c.tenant, 'kind': 'app', 'stream': 'app', 'tenant': c.tenant, 'data_class': c.data_class, 'port': ports.app[c.tenant], 'orgid': 'app-tenant-' ~ c.tenant}) -%}
       {%-   endif -%}
       {%- endfor -%}
-      {{ out | sort(attribute='tenant') }}
+      {{ out | sort(attribute='id') }}
   tasks:
     - name: Alloy (from the mirror)
       ansible.builtin.dnf:
@@ -189,6 +320,7 @@
   vars:
     alloy_gw_ip: "{{ hostvars[groups['role_alloy_gw'][0]].cloud_ref.address }}"
     sec_port: "{{ {'a': 43181, 'b': 43182}[cloud_ref.tenant] }}"
+    app_port: "{{ {'a': 43171, 'b': 43172}[cloud_ref.tenant] }}"
   tasks:
     - name: Packages (from the mirror)
       ansible.builtin.dnf:
@@ -334,6 +466,52 @@
         enabled: true
         state: "{{ yaraunit.changed | ternary('restarted', 'started') }}"
         daemon_reload: "{{ yaraunit.changed or oldtimer.changed }}"
+
+    - name: Synthetic tenant app (JSON log lines to the journal as cloud-ref-app)
+      ansible.builtin.copy:
+        dest: /usr/local/bin/cloud-ref-demo-app
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3 -I
+          # Managed by obs.yml. Stand-in for a tenant workload: one structured JSON log line per
+          # minute (allowlisted fields plus free text) on stdout, i.e. the journal.
+          import json, time, uuid
+          while True:
+              print(json.dumps({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "level": "info",
+                                "service": "demo-app", "event_code": "HEARTBEAT", "request_id": uuid.uuid4().hex,
+                                "message": "heartbeat from the synthetic tenant app"}), flush=True)
+              time.sleep(60)
+
+    - name: Synthetic tenant app unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloud-ref-demo-app.service
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          [Unit]
+          Description=cloud-ref: synthetic tenant app (structured JSON logs)
+          [Service]
+          ExecStart=/usr/local/bin/cloud-ref-demo-app
+          SyslogIdentifier=cloud-ref-app
+          DynamicUser=yes
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      register: appunit
+
+    - name: Synthetic tenant app running
+      ansible.builtin.systemd_service:
+        name: cloud-ref-demo-app
+        enabled: true
+        state: started
+        daemon_reload: "{{ appunit.changed }}"
+
+    - name: Alloy may read the journal (app logs)
+      ansible.builtin.user:
+        name: alloy
+        groups: systemd-journal
+        append: true
+      notify: Restart alloy
 
     - name: Agent config
       ansible.builtin.template:

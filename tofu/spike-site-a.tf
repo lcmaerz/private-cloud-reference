@@ -260,6 +260,7 @@ module "tenant_a_app_01_firewall" {
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (via edge-gw-a)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a: client certificate (via edge-gw-a)" },
     { type = "out", proto = "tcp", dport = tostring(local.sec_ports.a.port), dest = local.alloy_gw_a.ip, comment = "security receiver tenant A on alloy-gw-a" },
+    { type = "out", proto = "tcp", dport = tostring(local.app_ports.a.port), dest = local.alloy_gw_a.ip, comment = "app-log receiver tenant A on alloy-gw-a" },
   ]
 }
 

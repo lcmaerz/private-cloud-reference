@@ -1,0 +1,14 @@
+# Managed by obs.yml (card v03-v05). Alertmanager on loopback; the only receiver is the local
+# pager sink (cloud-ref-pager on 127.0.0.1:9099), which logs alert name, severity, site, tenant
+# and runbook URL to the journal. A real paging channel comes with the dead-man monitor.
+route:
+  receiver: pager-sink
+  group_by: [alertname, tenant]
+  group_wait: 5s
+  group_interval: 1m
+  repeat_interval: 4h
+receivers:
+  - name: pager-sink
+    webhook_configs:
+      - url: http://127.0.0.1:9099/
+        send_resolved: true
