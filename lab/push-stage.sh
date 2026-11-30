@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics|pbs-rotate|pbs-operator|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -46,7 +46,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics) ;;
+  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics|pbs-rotate|pbs-operator) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
@@ -55,7 +55,7 @@ if [ -z "$target" ]; then
 fi
 
 vars="WG_OOB_ADDR=$oob_ip/24 WG_OOB_PORT=$port"
-for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP VM_STORAGE PROBE_VMID TOKEN_DAYS TEMPLATE_VMID TEMPLATE_IMAGE ROTATE_WITHIN_DAYS ROTATE_FORCE HP_DATASTORE_GB; do
+for v in WAN_IF FW_ROLLBACK_SECS FW_TAILSCALE_TEMP VM_STORAGE PROBE_VMID TOKEN_DAYS TEMPLATE_VMID TEMPLATE_IMAGE ROTATE_WITHIN_DAYS ROTATE_FORCE HP_DATASTORE_GB PBS_OPERATOR_RESET; do
   eval "val=\${$v:-}"
   [ -n "$val" ] && vars="$vars $v=$(printf '%q' "$val")"
 done

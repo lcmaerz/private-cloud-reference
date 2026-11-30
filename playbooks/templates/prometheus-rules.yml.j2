@@ -81,3 +81,29 @@ groups:
           tenant: '{{ '{{' }} $labels.tenant_id {{ '}}' }}'
         annotations:
           runbook_url: https://runbooks.msp.internal/log-source#{{ '{{' }} $labels.instance {{ '}}' }}
+  - name: tokens
+    rules:
+      # Card pbs-token-rotation: PVE and PBS kit tokens (textfiles on the PVE hosts and pbs-b).
+      # Rotation: PVE `push-stage.sh <site> rotate-tokens` + fetch-tokens.sh; PBS `push-stage.sh
+      # site-b pbs-rotate` + pbs-keys.sh. The token is named in the runbook anchor.
+      - alert: TokenExpiring
+        expr: (cloud_ref_token_expiry_timestamp_seconds > 0) and (cloud_ref_token_expiry_timestamp_seconds - time() < 14 * 86400) and (cloud_ref_token_expiry_timestamp_seconds > time())
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/token-rotation#{{ '{{' }} $labels.kind {{ '}}' }}-{{ '{{' }} $labels.token {{ '}}' }}
+      - alert: TokenExpired
+        expr: (cloud_ref_token_expiry_timestamp_seconds > 0) and (cloud_ref_token_expiry_timestamp_seconds <= time())
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          runbook_url: https://runbooks.msp.internal/token-rotation#{{ '{{' }} $labels.kind {{ '}}' }}-{{ '{{' }} $labels.token {{ '}}' }}
+      - alert: TokenNeverExpires
+        expr: cloud_ref_token_expiry_timestamp_seconds == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/token-rotation#{{ '{{' }} $labels.kind {{ '}}' }}-{{ '{{' }} $labels.token {{ '}}' }}

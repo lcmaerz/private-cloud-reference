@@ -91,6 +91,10 @@ record "tenant_cannot_reach_host_exporter" yes "$(on tenant-a-app-01 "timeout 5 
 record "ca-a_cannot_reach_host_exporter" yes "$(on ca-a "timeout 5 bash -c '</dev/tcp/10.90.254.21/9100' 2>/dev/null && echo no || echo yes")"
 record "ca-b_cannot_reach_pbs-b_exporter" yes "$(on ca-b "timeout 5 bash -c '</dev/tcp/10.90.252.20/9100' 2>/dev/null && echo no || echo yes")"
 record "ca-b_cannot_reach_pbs-b_api" yes "$(on ca-b "timeout 5 bash -c '</dev/tcp/10.90.252.20/8007' 2>/dev/null && echo no || echo yes")"
+# The counted rule sees only new connections (it follows the established-accept) and the
+# collectors keep theirs open: open one fresh connection per site before reading the counters.
+on alloy-gw-a "curl -s -o /dev/null -m 5 http://10.90.254.21:9100/metrics" >/dev/null
+on obs-core-b "curl -s -o /dev/null -m 5 http://10.90.254.22:9100/metrics" >/dev/null
 for g in edge-gw-a edge-gw-b; do
   record "$g.host_metrics_counter_counts" yes "$(on $g "nft list counter inet msp-edge host_metrics | awk '/packets/ {print (\$2 > 0) ? \"yes\" : \"no\"}'")"
 done

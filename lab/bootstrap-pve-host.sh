@@ -19,6 +19,8 @@
 #   bootstrap-pve-host.sh pbs-storage       per-tenant PBS storages + jobs (secrets on stdin)
 #   bootstrap-pve-host.sh host-metrics      wg-metrics to the site's edge gateway, node exporter + PVE status
 #                                           (Site B also pbs-b and audit-sink-b; card hostplane-metrics)
+#   bootstrap-pve-host.sh pbs-rotate        Site B: regenerate pbs-b token secrets due for rotation
+#   bootstrap-pve-host.sh pbs-operator      Site B: operator@pbs UI login (Admin); password via pbs-operator.sh
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -97,6 +99,8 @@ usage: bootstrap-pve-host.sh <stage>
   pbs-tenants        Site B only: pbs-b namespaces, per-host users, per-tenant tokens, retention jobs
   pbs-storage        Per-tenant PBS storages + daily jobs; token secrets on stdin (pbs-keys.sh)
   host-metrics       wg-metrics peer of the edge gateway, node exporter + PVE status (needs EDGE_WG_PUBKEY, EDGE_WG_ENDPOINT)
+  pbs-rotate         Site B: regenerate pbs-b token secrets expiring within ROTATE_WITHIN_DAYS (ROTATE_FORCE=1: all)
+  pbs-operator       Site B: operator@pbs UI login (Admin), password via pbs-operator.sh (PBS_OPERATOR_RESET=1: new one)
   rotate-tokens      New secret + expiry for kit tokens expiring within ROTATE_WITHIN_DAYS (14), ROTATE_FORCE=1: all
   status             Show what the stages have set up
 EOF
@@ -1158,9 +1162,15 @@ for pair in site-a:tenant-a site-a:tenant-b site-b:tenant-a; do
     || { proxmox-backup-debug api create /access/users --userid "\$u" --comment "cloud-ref backups from pve-\$site, tokens only" >/dev/null; echo "made user \$u"; }
   # Tokens can never exceed their user, so the user gets the same role on each of its namespaces.
   proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreBackup --auth-id "\$u" >/dev/null
+  # Tokens expire like the PVE ones (TOKEN_DAYS, max 90; card pbs-token-rotation): new ones at
+  # creation, older ones without an expiry get one here; pbs-rotate renews them.
+  exp=\$(( \$(date +%s) + $TOKEN_DAYS * 86400 ))
   if ! proxmox-backup-manager user list-tokens "\$u" --output-format json | grep -q "\"tokenid\":\"\$u!\$t\""; then
-    v=\$(proxmox-backup-debug api create "/access/users/\$u/token/\$t" --comment "cloud-ref \$t" --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+    v=\$(proxmox-backup-debug api create "/access/users/\$u/token/\$t" --comment "cloud-ref \$t" --expire "\$exp" --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
     echo "secret \$site \$t \$v"; v=
+  elif [ "\$(proxmox-backup-manager user list-tokens "\$u" --output-format json | python3 -c 'import json,sys; print(next((t.get("expire", 0) for t in json.load(sys.stdin) if t["tokenid"] == sys.argv[1]), 0))' "\$u!\$t")" = 0 ]; then
+    proxmox-backup-debug api set "/access/users/\$u/token/\$t" --expire "\$exp" >/dev/null
+    echo "made expiry \$u!\$t \$(date -d @\$exp +%F)"
   fi
   proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreBackup --auth-id "\$u!\$t" >/dev/null
 done
@@ -1204,6 +1214,148 @@ stage_pbs_tenants() {
 [OK] pbs-tenants done: datastore $PBS_STORE, namespaces tenant-a tenant-b, tokens with DatastoreBackup on
      their own namespace, prune daily (7/4/3), GC daily, verify weekly. pbs-b fingerprint: $fp
 Next: lab/workstation/pbs-keys.sh site-a ; lab/workstation/pbs-keys.sh site-b
+NEXT
+}
+
+# --- pbs-rotate / pbs-operator (card pbs-token-rotation) -----------------------------------
+# pbs-rotate: regenerates the secrets of pbs-b's tenant tokens in place (PBS keeps their ACLs)
+# when at most ROTATE_WITHIN_DAYS (14) are left, or all with ROTATE_FORCE=1, with a new expiry
+# of TOKEN_DAYS. The new secrets wait in /root/cloud-ref/pbs/ (0600) for pbs-keys.sh, which
+# moves them into the Keychain and rewrites each host's storage password; until then the
+# hosts' backups fail (run pbs-keys.sh for both sites right after).
+PBS_PAIRS="site-a:tenant-a site-a:tenant-b site-b:tenant-a"
+pbs_rotate_cfg() { # within force days -> script for pbs-b
+  cat <<CFG
+set -eu
+within=$1; force=$2; days=$3
+for pair in $PBS_PAIRS; do
+  site=\${pair%:*}; t=\${pair#*:}; u="cloudref-\$site@pbs"
+  info=\$(proxmox-backup-manager user list-tokens "\$u" --output-format json | python3 -c 'import json,sys; t=next((t for t in json.load(sys.stdin) if t["tokenid"] == sys.argv[1]), None); print("missing" if t is None else t.get("expire", 0))' "\$u!\$t")
+  [ "\$info" != missing ] || { echo "missing \$u!\$t"; continue; }
+  left=\$(( (info - \$(date +%s)) / 86400 ))
+  if [ "\$force" != 1 ] && [ "\$info" -gt 0 ] && [ "\$left" -gt "\$within" ]; then echo "keep \$u!\$t \$left"; continue; fi
+  acl0=\$(proxmox-backup-manager acl list --output-format json | python3 -c 'import json,sys; print(sorted((a["path"], a["roleid"]) for a in json.load(sys.stdin) if a["ugid"] == sys.argv[1]))' "\$u!\$t")
+  exp=\$(( \$(date +%s) + days * 86400 ))
+  # PBS returns the new secret as "secret" (create returns "value"): no secret, no rotation claimed.
+  v=\$(proxmox-backup-debug api set "/access/users/\$u/token/\$t" --regenerate true --expire "\$exp" --output-format json | python3 -c 'import json,sys; d=json.load(sys.stdin) or {}; print(d.get("secret") or d.get("value") or "")')
+  [ -n "\$v" ] || { echo "nosecret \$u!\$t"; continue; }
+  echo "secret \$site \$t \$v"; v=
+  acl1=\$(proxmox-backup-manager acl list --output-format json | python3 -c 'import json,sys; print(sorted((a["path"], a["roleid"]) for a in json.load(sys.stdin) if a["ugid"] == sys.argv[1]))' "\$u!\$t")
+  now=\$(proxmox-backup-manager user list-tokens "\$u" --output-format json | python3 -c 'import json,sys; print(next(t.get("expire", 0) for t in json.load(sys.stdin) if t["tokenid"] == sys.argv[1]))' "\$u!\$t")
+  [ "\$acl0" = "\$acl1" ] && echo "aclsame \$u!\$t" || echo "aclchanged \$u!\$t"
+  echo "rotated \$u!\$t \$now"
+done
+CFG
+}
+
+stage_pbs_rotate() {
+  require_root
+  require_pve
+  [[ "$(site_name)" == site-b ]] || die "pbs-b lives on Site B: run pbs-rotate there"
+  local within=${ROTATE_WITHIN_DAYS:-14} force=${ROTATE_FORCE:-0} r line site t v n=0 bad=0 tok f
+  [[ "$within" =~ ^[0-9]+$ ]] || die "ROTATE_WITHIN_DAYS must be a number of days"
+  [[ "$TOKEN_DAYS" =~ ^[0-9]+$ ]] && (( TOKEN_DAYS >= 1 && TOKEN_DAYS <= 90 )) || die "TOKEN_DAYS must be 1-90"
+  install -d -m 700 "$PBS_SECRET_DIR"
+  for f in "$PBS_SECRET_DIR"/site-*.secret; do
+    [[ -e "$f" ]] && die "a secret still waits in $f: run pbs-keys.sh first"
+  done
+  r=$(pbs_rotate_cfg "$within" "$force" "$TOKEN_DAYS" | hp_ssh "$PBS_HOST") || die "pbs-b: rotation failed"
+  while read -r line; do
+    case "$line" in
+      secret\ *)
+        read -r _ site t v <<<"$line"
+        ( umask 077; printf '%s\n' "$v" > "$PBS_SECRET_DIR/$site-$t.secret" ); v="" ;;
+      rotated\ *) read -r _ tok v <<<"$line"; log OK "$tok rotated: new secret, expires $(date -d "@$v" +%F)"; n=$((n + 1)) ;;
+      keep\ *) read -r _ tok v <<<"$line"; log INFO "$tok: $v days left, not rotated (threshold $within)" ;;
+      aclchanged\ *) log FAIL "${line#aclchanged }: ACLs changed during rotation"; bad=1 ;;
+      nosecret\ *) log FAIL "${line#nosecret }: PBS returned no secret (the token may be regenerated: re-run with ROTATE_FORCE=1)"; bad=1 ;;
+      missing\ *) log FAIL "${line#missing }: no such token (run pbs-tenants)"; bad=1 ;;
+    esac
+  done <<<"$r"
+  logger -t cloud-ref-token-rotation -p auth.notice "rotated $n pbs-b token(s)"
+  (( bad == 0 )) || die "pbs-rotate finished with errors"
+  cat <<NEXT
+[OK] pbs-rotate done: $n pbs-b token(s) rotated. The old secrets no longer work; backups fail until:
+  lab/workstation/pbs-keys.sh site-a ; lab/workstation/pbs-keys.sh site-b
+NEXT
+}
+
+# pbs-operator: a named operator login for the PBS UI (Admin on /), reached over wg-oob only.
+# PBS's CLI and API take passwords only as arguments, so the password is set as a SHA-512 crypt
+# hash in pbs-b's shadow.json (keyed by the user name without realm; PBS itself writes yescrypt,
+# and its crypt() check accepts both) under PBS's own lock (openssl reads it from stdin), and
+# proven by a login through PBS's API (password on stdin). A generated password waits in
+# /root/cloud-ref/pbs/operator.password (0600) for pbs-operator.sh, which moves it into the
+# Keychain. Re-runs never change a working login (PBS_OPERATOR_RESET=1 sets a new password).
+# TOTP is enrolled by the operator in the UI; the count of TFA entries is reported.
+pbs_operator_cfg() { # -> script for pbs-b; a preamble sets pw and SETPW (all of it is ssh's stdin)
+  cat <<'CFG'
+set -eu
+u=operator@pbs
+proxmox-backup-manager user list --output-format json | grep -q "\"userid\":\"$u\"" \
+  || { proxmox-backup-debug api create /access/users --userid "$u" --comment "cloud-ref operator (UI, over wg-oob)" >/dev/null; echo "made user $u"; }
+proxmox-backup-manager acl update / Admin --auth-id "$u" >/dev/null
+if [ "${SETPW:-0}" = 1 ] && [ -n "$pw" ]; then
+  h=$(printf '%s' "$pw" | openssl passwd -6 -stdin)
+  ( flock 9
+    H="$h" python3 -c '
+import json, os
+p = "/etc/proxmox-backup/shadow.json"
+d = json.load(open(p)); d.pop("operator@pbs", None); d["operator"] = os.environ["H"]   # keyed by name, no realm
+tmp = p + ".tmp"
+with open(tmp, "w") as f: json.dump(d, f)
+os.chmod(tmp, 0o600); os.replace(tmp, p)'
+  ) 9>/etc/proxmox-backup/shadow.json.lock
+  echo "password set"
+fi
+code=skipped
+if [ -n "$pw" ]; then
+  code=$(printf '%s' "$pw" | python3 -c '
+import json, ssl, sys, urllib.parse, urllib.request
+pw = sys.stdin.read()
+ctx = ssl._create_unverified_context()   # localhost, PBS self-signed
+body = urllib.parse.urlencode({"username": "operator@pbs", "password": pw}).encode()
+try:
+    r = urllib.request.urlopen(urllib.request.Request("https://127.0.0.1:8007/api2/json/access/ticket", data=body), context=ctx, timeout=10)
+    print(r.status if "ticket" in json.load(r).get("data", {}) else "noticket")
+except Exception as e:
+    print(getattr(e, "code", type(e).__name__))')
+fi
+echo "login=$code"
+pw=
+echo "tfa=$(python3 -c 'import json; d=json.load(open("/etc/proxmox-backup/tfa.json")); u=d.get("users", {}).get("operator@pbs", {}); print(sum(len(v) for v in u.values() if isinstance(v, list)))' 2>/dev/null || echo 0)"
+CFG
+}
+
+stage_pbs_operator() {
+  require_root
+  require_pve
+  [[ "$(site_name)" == site-b ]] || die "pbs-b lives on Site B: run pbs-operator there"
+  install -d -m 700 "$PBS_SECRET_DIR"
+  local f="$PBS_SECRET_DIR/operator.password" pw="" r setpw=0 has
+  # A password is set only when operator@pbs has none yet (or PBS_OPERATOR_RESET=1), or when a
+  # generated one still waits for pbs-operator.sh: re-runs never change a working login.
+  has=$(printf '%s\n' "python3 -c 'import json; print(1 if \"operator\" in json.load(open(\"/etc/proxmox-backup/shadow.json\")) else 0)'" | hp_ssh "$PBS_HOST") \
+    || die "pbs-b: cannot read the operator state"
+  if [[ -s "$f" ]]; then pw=$(cat "$f"); [[ "$has" == 1 ]] || setpw=1
+  elif [[ "$has" != 1 || "${PBS_OPERATOR_RESET:-0}" == 1 ]]; then pw=$(openssl rand -base64 24 | tr -d '/+=\n'); setpw=1
+  fi
+  # The password travels inside the script text, which is ssh's stdin (never an argument).
+  r=$( { printf 'SETPW=%s\n' "$setpw"; printf "pw=\$(cat <<'CRPW'\n%s\nCRPW\n)\n" "$pw"; pbs_operator_cfg; } | hp_ssh "$PBS_HOST" ) \
+    || die "pbs-b: operator setup failed"
+  printf '%s\n' "$r" | grep -E '^(made|password)' | sed 's/^/[OK] pbs-b: /' || true
+  if [[ -n "$pw" ]]; then
+    [[ "$(printf '%s\n' "$r" | sed -n 's/^login=//p')" == 200 ]] || die "operator@pbs cannot log in ($(printf '%s\n' "$r" | sed -n 's/^login=//p'))"
+    ( umask 077; printf '%s\n' "$pw" > "$f" )
+    log OK "operator@pbs: login proven; password waits in $f for pbs-operator.sh"
+  else
+    log OK "operator@pbs: password unchanged (in the Keychain; PBS_OPERATOR_RESET=1 sets a new one)"
+  fi
+  pw=""
+  log OK "operator@pbs: Admin on /; TOTP entries: $(printf '%s\n' "$r" | sed -n 's/^tfa=//p')"
+  cat <<NEXT
+[OK] pbs-operator done. From the workstation: lab/workstation/pbs-operator.sh (password -> Keychain),
+     then log in at https://10.90.252.20:8007 (over wg-oob) and enrol TOTP (user menu -> TFA).
 NEXT
 }
 
@@ -1768,6 +1920,12 @@ HEAD
   qm list 2>/dev/null | awk 'NR > 1 {n[$3]++} END {for (s in n) printf "cloud_ref_pve_guests{kind=\"qemu\",state=\"%s\"} %d\n", s, n[s]}'
   echo '# TYPE cloud_ref_pve_storage_bytes gauge'
   pvesm status 2>/dev/null | awk 'NR > 1 && $3 == "active" {printf "cloud_ref_pve_storage_bytes{storage=\"%s\",kind=\"total\"} %d\ncloud_ref_pve_storage_bytes{storage=\"%s\",kind=\"used\"} %d\n", $1, $4 * 1024, $1, $5 * 1024}'
+  echo '# TYPE cloud_ref_token_expiry_timestamp_seconds gauge'
+BODY
+  printf '  for u in %s; do\n' "$KIT_TOKEN_USERS"
+  cat <<'BODY'
+    pveum user token list "$u" --output-format json 2>/dev/null | python3 -c 'import json,sys; [print("cloud_ref_token_expiry_timestamp_seconds{kind=\"pve\",token=\"%s!%s\"} %d" % (sys.argv[1], t["tokenid"], t.get("expire", 0))) for t in json.load(sys.stdin)]' "$u"
+  done
   echo '# TYPE cloud_ref_wg_handshake_age_seconds gauge'
   now=$(date +%s)
   for i in wg-oob wg-metrics; do
@@ -1811,6 +1969,11 @@ if [ "$1" = pbs-b ]; then
   echo '# TYPE cloud_ref_pbs_datastore_bytes gauge'
   p=\$(proxmox-backup-manager datastore list --output-format json 2>/dev/null | python3 -c 'import json,sys; print(next((d["path"] for d in json.load(sys.stdin) if d["name"] == "cloud-ref"), ""))')
   [ -n "\$p" ] && df -B1 --output=size,used "\$p" | awk 'NR == 2 {printf "cloud_ref_pbs_datastore_bytes{kind=\"total\"} %d\ncloud_ref_pbs_datastore_bytes{kind=\"used\"} %d\n", \$1, \$2}'
+  # Token expiry (card pbs-token-rotation): 0 = never (alert TokenNeverExpires).
+  echo '# TYPE cloud_ref_token_expiry_timestamp_seconds gauge'
+  for u in cloudref-site-a@pbs cloudref-site-b@pbs; do
+    proxmox-backup-manager user list-tokens "\$u" --output-format json 2>/dev/null | python3 -c 'import json,sys; [print("cloud_ref_token_expiry_timestamp_seconds{kind=\"pbs\",token=\"%s\"} %d" % (t["tokenid"], t.get("expire", 0))) for t in json.load(sys.stdin)]'
+  done
 SCRIPT
 else
   cat >> /usr/local/sbin/cloud-ref-hp-metrics.new <<'SCRIPT'
@@ -2020,6 +2183,8 @@ case "${1:-}" in
   pbs-tenants) stage_pbs_tenants ;;
   pbs-storage) stage_pbs_storage ;;
   host-metrics) stage_host_metrics ;;
+  pbs-rotate) stage_pbs_rotate ;;
+  pbs-operator) stage_pbs_operator ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

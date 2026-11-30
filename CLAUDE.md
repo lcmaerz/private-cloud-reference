@@ -402,6 +402,11 @@ follow-up. Snapshot now: `repo.yml -e sync=true`.
   tenant per host** with its own client-side key; keys escrowed via paperkey offline outside Site A.
   Lab limitation: pbs-b lives on pve-site-b (root there can wipe it); production adds off-domain
   immutable copy. RPO 24 h; cross-site RTO ≈ 15 min + dataset size / WAN throughput. V-08 in v0.2.
+- PBS tokens (2026-11-30, card pbs-token-rotation): 89-day expiry; rotation `lab/push-stage.sh
+  site-b pbs-rotate` (`ROTATE_FORCE=1` for all) then `pbs-keys.sh site-a` + `site-b`. Expiry of
+  PBS and PVE kit tokens in the textfiles; alerts `TokenExpiring`/`TokenExpired`/`TokenNeverExpires`.
+  Operator UI login `operator@pbs` (Admin, wg-oob, TOTP): `lab/workstation/pbs-operator.sh`
+  (Keychain `cloud-ref-pbs / operator`, `--password` to the clipboard).
 - Host audit (as built 2026-11-29, RFC F-34): **each PVE host seals its own journal** (journald
   FSS, 15 min epochs; verification key per host in the Keychain `cloud-ref-fss / <site>/host`)
   and uploads to `audit-sink-b` via `systemd-journal-upload`, plain HTTP inside `wg-oob`/`vmbr91`.
@@ -543,6 +548,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/hostplane-metrics-check.sh` | 34 checks: four hosts up with PVE/PBS/audit metrics, wg-metrics peer and AllowedIPs, exporters on their own address only, firewall rules, negative paths (tenant, ca-a, ca-b, host -> receivers), counters; `--drill`: pbs-b exporter stops → page with `#pbs-b`, resolves. |
 | `lab/verify/log-source-check.sh` | Readability + read position per tenant source, rules loaded; drill: tenant B's audit log root-only → `LogSourceUnreadable` pages (critical, tenant b), restored, resolves. |
 | `lab/workstation/ntfy-box.sh`, `lab/verify/ntfy-poll.sh` | Self-hosted ntfy on the operator's third box (Debian package, tailnet :2586 for the phone, HTTPS :8443 pinned cert + `pager` token for obs-core-b, ufw 8443 from Site B only, deny-all); drills read the topic over the tailnet as `phone`. |
+| `lab/bootstrap-pve-host.sh` **`pbs-rotate`**, **`pbs-operator`** + `lab/workstation/pbs-operator.sh`, `lab/verify/pbs-rotation-check.sh` | Site B: regenerate due pbs-b token secrets in place (ACLs kept, new 89-day expiry, refuses while a secret waits); operator@pbs UI login (Admin, password via shadow.json hash, login proven, never reset on re-runs). Drill (32 checks): expiring alert, due vs forced rotation, old 401 / new 200, storages active, ACLs unchanged. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -668,8 +674,8 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   site-b/audit-sink-b` (the abandoned sink key). Both safe for the operator to remove.
 - Test 3 step 4 on Site B now tests the production `msp_oob` instead of loading and deleting a
   temporary one (which would have removed E-01 routing).
-- PBS has no login for the operator yet (root has no password); tokens and namespaces come
-  with `pbs-keys`.
+- PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
+  come with `pbs-keys`.
 
 **Lab findings (repo-split, 2026-11-29):**
 - RFC F-41 (AlmaLinux mirrorlist hands out HTTP mirrors; `?protocol=https`), F-42 (Smallstep
@@ -734,6 +740,14 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - The pager sink is a systemd dynamic user: the pinned ntfy certificate must reach it as a
   credential like the token (`/etc/cloud-ref/ntfy` is root 0700; curl exit 77 otherwise). The
   playbook's sink post-check (empty notification) can't see that; the probe did (cloud-ref-paging red).
+- RFC F-60 (open, card fss-rotation): pve-site-a's sealed journal failed `--verify` (online file
+  read during writes; after a forced rotation "Epoch sequence not continuous"). Entry-by-entry
+  comparison with audit-sink-b's copy: 0 of 22,878 host entries missing or altered. Neither host
+  had rotated a sealed file before; `hostplane-check`'s audit check stays red until resolved.
+- Temp-file-and-rename edits drop the executable bit: `chmod +x` afterwards (git shows mode changes).
+- A Python edit `open(p, 'w').write(open(p).read())` truncates before reading: it emptied
+  `bootstrap-pve-host.sh` once (restored from Git, edits reapplied). Edit scripts write a
+  temp file and rename.
 - RFC F-58: ntfy.sh's per-address daily quota ran out (drills + probe + alerts from Site B's one
   address): 429, no pages; replaced by the self-hosted ntfy. The box runs Docker and the
   operator's Komodo agent (`periphery`): ntfy runs natively, Debian's package user is `_ntfy`.
@@ -769,8 +783,9 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   (`cloud-ref-pbs-key`): losing the workstation and Site A together loses the backups' keys (ASM-06).
 - RFC F-36..F-38: PBS CLI panic (API used instead); unencrypted client log (accepted);
   Site A had no `storage.cfg` (first write kept `local`).
-- Open: PBS token expiry/rotation (PBS tokens have none yet; PVE token rotation doesn't cover
-  them); operator login to the PBS UI (no user yet); V-08 restore on Site B stays v0.2.
+- PBS token rotation and the operator login: done 2026-11-30 (card pbs-token-rotation, RFC F-59:
+  PBS takes passwords only as arguments; `shadow.json` is keyed by name without realm). V-08
+  restore on Site B stays v0.2.
 
 **Lab findings (Test 3):**
 - **Spoofed operator source is accepted on both hosts.** `proxmox-firewall`'s built-in
