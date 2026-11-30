@@ -100,7 +100,7 @@ accepted lab deviation from INV-04 and "`vmbr0` never forwards", outside the kit
 | --- | --- | --- | --- |
 | 1: hypervisor OOB | `wg-oob` on the PVE hosts | `10.90.253.0/24`, `udp/51821` | `.1` pve-site-a, `.2` pve-site-b, `.10` operator |
 | 1b: Site B host plane | `vmbr91` on pve-site-b | `10.90.252.0/24` | `.1` pve-site-b, `.20` pbs-b, `.21` audit-sink-b |
-| 2+3: guest admin + inter-site | single `wg0` on `edge-gw-*` | `10.90.254.0/24`, `udp/51820` | `.1` edge-gw-a, `.2` edge-gw-b, `.10` operator |
+| 2+3: guest admin + inter-site | single `wg0` on `edge-gw-*` | `10.90.254.0/24`, `udp/51820` | `.1` edge-gw-a, `.2` edge-gw-b, `.10` operator; `.21`/`.22` PVE hosts (`wg-metrics`, scrape only) |
 
 - Hosts accept `:8006`/`:22` **only from `10.90.253.10` on `wg-oob`**. Hosts never talk to each
   other's management stack. Exception (E-01): pve-site-a → `pbs-b:8007` and
@@ -333,7 +333,14 @@ have no order and start after the kit, about 45 s later than before (operator OK
   counters, `ip_forward`) with their `alloy` cert to the own site's collector: alloy-gw-a :43190 /
   obs-core-b's new Alloy :43290 (→ Prometheus loopback). Alerts `PlatformMetricsMissing`,
   `PlatformUnitDown` (host/unit in the runbook anchor). Hosts outside the mirror: grafana repo,
-  `includepkgs=alloy`; flows `cab_to_repo`, `edgeb_to_repo`. Host plane not covered (vmbr91 sealed).
+  `includepkgs=alloy`; flows `cab_to_repo`, `edgeb_to_repo`.
+- Host-plane metrics (2026-11-30, card hostplane-metrics): host stage `host-metrics` (both sites,
+  `lab/push-stage.sh <site> host-metrics`, stores the host key in `lab/workstation/keys/`):
+  `wg-metrics` peer of the own edge gateway (`.21`/`.22`, AllowedIPs = collector), Debian
+  node exporter on the tunnel address + PVE textfile; Site B also pbs-b/audit-sink-b exporters,
+  `msp_oob` rule wg-metrics -> vmbr91 :9100 from obs-core-b. Collectors pull (gateway counter
+  `host_metrics`); `AuditUploadStale` alert. Order: stage, `bootstrap-edge.yml` (with `.env`),
+  `edge-gw.yml`, firewall stage + confirm (host.fw 9100 rule), `obs.yml`.
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -527,6 +534,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/alert-paging-check.sh` | 22 checks: topic custody (root 0600, = Keychain, not in unit/argv/journal), dynamic-user sink, pin, synthetic alert pages FIRING with paging fields only (leak markers stay out), resolved at low priority, real canary on tenant B pages both canaries, no delivery failures, edge counter. |
 | `lab/verify/paging-health-check.sh` | 19 checks: probe URL custody and timer, forced round trip readable on the topic, four checks up; ntfy path cut on edge-gw-b: `cloud-ref-paging` down < 150 s while the dead-man checks stay up, real delivery fails and is retried late, probe names the reason; heal: check up again, sink state recovered. |
 | `lab/verify/coverage-check.sh` | Every kit host delivers (labels, no sample loss over 5 min), no tenant labels on platform series, edge counters = nft's named counters, gate/table metrics, agents loopback-only with limits, grafana repo Alloy-only beside the base repos, flows counted, receivers need a certificate and are closed to tenant VLANs; `--drill`: ca-b's agent stops → `PlatformMetricsMissing` pages via ntfy, resolves. |
+| `lab/verify/hostplane-metrics-check.sh` | 34 checks: four hosts up with PVE/PBS/audit metrics, wg-metrics peer and AllowedIPs, exporters on their own address only, firewall rules, negative paths (tenant, ca-a, ca-b, host -> receivers), counters; `--drill`: pbs-b exporter stops → page with `#pbs-b`, resolves. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -703,6 +711,18 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   upstream base repos (no egress): Alloy installs with `--disablerepo='*' --enablerepo=cloud-ref-grafana`.
 - `bootstrap-edge.yml` needs `.env` in the environment (`set -a; . ./.env`); it now leaves wg0-plane
   far ends (edgeb_to_repo) out of AllowedIPs (already the peer's own address).
+
+**Lab findings (hostplane-metrics, 2026-11-30):**
+- RFC F-55: Debian auto-started the node exporter on `[::]:9100` (tailscale0 open) before the stage
+  bound it; stopped within minutes, installs now block starts (`policy-rc.d`).
+- **pve-site-a's `/boot` is full** (451 MB, three kernels; running 7.0.14-19): `initramfs-tools`
+  can't rebuild the 7.0.14-30 initramfs, so dpkg stays half-configured and any apt install on that
+  host ends with an error. Operator's host maintenance (e.g. remove the 6.8.12-18 kernel), not kit.
+- RFC F-56: tenant-b's running auditd had lost `log_group = alloy`: each rotation made a root-only
+  audit.log (Alloy: permission denied) until the next `obs.yml`; ~15 min of tenant B audit events
+  missed the pipeline. `obs.yml` now HUPs auditd when the active log lacks the group.
+- With `pipefail`, `curl | grep -q` fails on SIGPIPE: read the page into a variable first.
+  Debian host-plane VMs use `systemd-timesyncd`, not chrony.
 
 **Lab findings (sec-receivers, 2026-11-29):**
 - RFC F-44: `wg syncconf` / `systemctl reload wg-quick@wg0` with our key-less `wg0.conf` removed the

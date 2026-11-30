@@ -14,7 +14,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 
-usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|status" >&2; exit 2; }
+usage() { echo "usage: $0 site-a|site-b wg-oob|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics|status" >&2; exit 2; }
 
 [ $# -eq 2 ] || usage
 site=$1
@@ -46,7 +46,7 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   exit 1
 fi
 case "$stage" in
-  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants) ;;
+  wg-oob|status|firewall|firewall-confirm|tokens|sdn|template|startup|rotate-tokens|host-plane|audit-upload|pbs-tenants|host-metrics) ;;
   *) usage ;;
 esac
 if [ -z "$target" ]; then
@@ -81,6 +81,20 @@ if [ "$stage" = "wg-oob" ]; then
   fi
 fi
 
+if [ "$stage" = "host-metrics" ]; then
+  # The site's edge gateway: its wg0 key (from bootstrap-edge.yml) and its WAN address + wg0 port.
+  case "$site" in
+    site-a) gw=edge-gw-a; gw_addr=${SITE_A_EDGE_WAN_ADDR:-}; gw_port=${SITE_A_WG0_PORT:-51820} ;;
+    *) gw=edge-gw-b; gw_addr=${SITE_B_EDGE_WAN_ADDR:-}; gw_port=${SITE_B_WG0_PORT:-51820} ;;
+  esac
+  kf="$repo/lab/workstation/keys/$gw.wg0.pub"
+  if [ ! -s "$kf" ] || [ -z "$gw_addr" ]; then
+    echo "need $kf (bootstrap-edge.yml) and the gateway's WAN address in .env" >&2
+    exit 1
+  fi
+  vars="$vars EDGE_WG_PUBKEY=$(printf '%q' "$(cat "$kf")") EDGE_WG_ENDPOINT=$(printf '%q' "${gw_addr%/*}:$gw_port")"
+fi
+
 echo "==> $site ($target): $stage"
 ssh "$target" 'mkdir -p ~/cloud-ref && chmod 700 ~/cloud-ref'
 scp -q "$here/bootstrap-pve-host.sh" "$target:cloud-ref/bootstrap-pve-host.sh"
@@ -88,3 +102,14 @@ scp -q "$here/bootstrap-pve-host.sh" "$target:cloud-ref/bootstrap-pve-host.sh"
 ssh -t "$target" "chmod 700 ~/cloud-ref/bootstrap-pve-host.sh && \
   if [ \"\$(id -u)\" -eq 0 ]; then env $vars ~/cloud-ref/bootstrap-pve-host.sh $stage; \
   else sudo env $vars ~/cloud-ref/bootstrap-pve-host.sh $stage; fi"
+
+if [ "$stage" = "host-metrics" ]; then
+  # The host's wg-metrics public key, for bootstrap-edge.yml (gitignored, public keys only).
+  sudo_p="sudo -n "; [ "${target%@*}" = root ] && sudo_p=""
+  pub=$(ssh -o BatchMode=yes "$target" "${sudo_p}wg show wg-metrics public-key" 2>/dev/null || true)
+  case "$pub" in
+    *=) printf '%s\n' "$pub" > "$repo/lab/workstation/keys/pve-$site.wg-metrics.pub"
+        echo "==> stored lab/workstation/keys/pve-$site.wg-metrics.pub" ;;
+    *) echo "could not read the host's wg-metrics key" >&2; exit 1 ;;
+  esac
+fi

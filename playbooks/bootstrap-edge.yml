@@ -26,6 +26,12 @@
           + edge_intersite_flows | default([]) | selectattr('dir', 'eq', 'in') | map(attribute='src') | list)
          | unique | reject('match', '^10\\.90\\.254\\.') | map('regex_replace', '$', '/32') | list }}
     wg0_address: "10.90.254.{{ (cloud_ref.site == 'a') | ternary(1, 2) }}"
+    # The site's PVE host as a wg0 peer of its own class (card hostplane-metrics): its collector
+    # scrapes the host's node exporter (and on Site B pbs-b/audit-sink-b behind it). The host
+    # dials in (no endpoint here); AllowedIPs admit exactly those sources.
+    host_peer:
+      key_file: "{{ playbook_dir }}/../lab/workstation/keys/pve-site-{{ cloud_ref.site }}.wg-metrics.pub"
+      allowed: "{{ ['10.90.254.21/32'] if cloud_ref.site == 'a' else ['10.90.254.22/32', '10.90.252.20/32', '10.90.252.21/32'] }}"
     # Per site from the contract (SITE_*_WG0_PORT in .env); 51820 is only the ASM-02 default.
     wg0_port: "{{ cloud_ref.wg0_port | default(51820) }}"
     operator_wg0_ip: 10.90.254.10
@@ -132,6 +138,14 @@
           PersistentKeepalive = 25
           {%   endif %}
           {% endfor %}
+          {% if host_peer.key_file is file %}
+
+          [Peer]
+          # pve-site-{{ cloud_ref.site }} (host-metrics peer class): replies to the collector's scrapes only;
+          # edge-gw.yml forwards collector -> :9100 and nothing the host starts.
+          PublicKey = {{ lookup('ansible.builtin.file', host_peer.key_file) | trim }}
+          AllowedIPs = {{ host_peer.allowed | join(', ') }}
+          {% endif %}
       register: wg0_conf
 
     - name: Is wg0 up already?
@@ -164,6 +178,12 @@
         {% for r in intersite_remote %}
         ip route replace {{ r }} dev wg0
         {% endfor %}
+        {% if host_peer.key_file is file %}
+        wg set wg0 peer '{{ lookup('ansible.builtin.file', host_peer.key_file) | trim }}' allowed-ips '{{ host_peer.allowed | join(',') }}'
+        {%   for r in host_peer.allowed if not r.startswith('10.90.254.') %}
+        ip route replace {{ r }} dev wg0
+        {%   endfor %}
+        {% endif %}
         # The key must still be there.
         [ "$(wg show wg0 private-key)" != "(none)" ]
       changed_when: true

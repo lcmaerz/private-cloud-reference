@@ -39,6 +39,19 @@ prometheus.relabel "platform_push" {
   forward_to = [prometheus.remote_write.local.receiver]
 }
 
+// Hosts outside the kit's Ansible reach (card hostplane-metrics): the PVE host{{ '' if cloud_ref.site == 'a' else ' and the host plane' }}, scraped
+// through the host's wg0 peer link (edge gateway forwards :9100 only), same labels as platform pushes.
+prometheus.scrape "hosts" {
+  targets = [
+{% for t in host_scrape_targets[cloud_ref.site] %}
+    {"__address__" = "{{ t.addr }}:9100", "instance" = "{{ t.name }}", "role" = "{{ t.role }}"},
+{% endfor %}
+  ]
+  scrape_interval = "30s"
+  scrape_timeout  = "10s"
+  forward_to      = [prometheus.relabel.platform_push.receiver]
+}
+
 // obs-core-b itself.
 prometheus.exporter.unix "self" {
   set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname", "textfile"]

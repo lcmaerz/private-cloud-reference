@@ -28,15 +28,18 @@ groups:
     rules:
       # Card metrics-coverage: every kit host (but the powered-off probe) must deliver metrics.
       # The page keeps the paging fields only; the host is named in the runbook URL's anchor.
-{% for h in groups['all'] | difference(groups['role_probe'] | default([])) | sort %}
+{% set expected = [] %}
+{% for h in groups['all'] | difference(groups['role_probe'] | default([])) %}{% set _ = expected.append({'name': h, 'site': hostvars[h].cloud_ref.site}) %}{% endfor %}
+{% for s in ['a', 'b'] %}{% for t in host_scrape_targets[s] %}{% set _ = expected.append({'name': t.name, 'site': s}) %}{% endfor %}{% endfor %}
+{% for h in expected | sort(attribute='name') %}
       - alert: PlatformMetricsMissing
-        expr: absent_over_time(up{instance=~"{{ h }}(\\.msp\\.internal)?"}[3m])
+        expr: absent_over_time(up{instance=~"{{ h.name }}(\\.msp\\.internal)?"}[3m]) or (max(up{instance="{{ h.name }}"}) == 0)
         for: 1m
         labels:
           severity: warning
-          site: {{ hostvars[h].cloud_ref.site }}
+          site: {{ h.site }}
         annotations:
-          runbook_url: https://runbooks.msp.internal/metrics-missing#{{ h }}
+          runbook_url: https://runbooks.msp.internal/metrics-missing#{{ h.name }}
 {% endfor %}
       # A kit unit is down or failed on a platform host (textfile metrics). The page keeps the
       # paging fields only; host and unit are named in the runbook URL's anchor.
@@ -47,3 +50,13 @@ groups:
           severity: warning
         annotations:
           runbook_url: https://runbooks.msp.internal/unit-down#{{ '{{' }} $labels.instance {{ '}}' }}-{{ '{{' }} $labels.unit {{ '}}' }}
+      # A host's journal upload to audit-sink-b has stalled (hostplane-metrics): the off-host
+      # copy of its sealed journal falls behind. The host is named in the runbook anchor.
+      - alert: AuditUploadStale
+        expr: max by (remote) (cloud_ref_audit_last_write_age_seconds) > 1800
+        for: 5m
+        labels:
+          severity: warning
+          site: b
+        annotations:
+          runbook_url: https://runbooks.msp.internal/audit-upload#{{ '{{' }} $labels.remote {{ '}}' }}

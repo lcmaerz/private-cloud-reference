@@ -29,6 +29,7 @@
   gather_facts: false
   vars_files:
     - vars/deadman.yml
+    - vars/metrics.yml
   vars:
     loki_retention: 744h   # 31 days
     prometheus_retention: 31d
@@ -467,6 +468,7 @@
   gather_facts: false
   vars_files:
     - vars/deadman.yml
+    - vars/metrics.yml
   vars:
     obs_core_ip: "{{ hostvars[groups['role_obs_core'][0]].cloud_ref.address }}"
     # Remote-write buffering (V-04, F-50). Alloy bridges a partition from its WAL only until
@@ -671,6 +673,10 @@
       ansible.builtin.shell: |
         set -eu
         c=0
+        # An active log that auditd created without the alloy group means the running auditd has
+        # a stale log_group (lost after a restart): HUP it too, not just the file (F-56), or every
+        # rotation hides the new audit log from Alloy until the next run.
+        if [ "$(stat -c %G /var/log/audit/audit.log)" != alloy ]; then kill -HUP "$(pidof auditd)"; c=1; fi
         [ "$(stat -c '%G %a' /var/log/audit)" = "alloy 750" ] || { chgrp alloy /var/log/audit; chmod 0750 /var/log/audit; c=1; }
         for f in /var/log/audit/audit.log*; do
           [ "$(stat -c %G "$f")" = alloy ] || { chgrp alloy "$f"; chmod 0640 "$f"; c=1; }

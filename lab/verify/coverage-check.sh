@@ -81,6 +81,10 @@ for h in edge-gw-a repo-sync-a edge-gw-b ca-b; do
   record "$h.grafana_repo_alloy_only" "includepkgs=alloy" "$(on "$h" "grep -h '^includepkgs' /etc/yum.repos.d/cloud-ref-grafana.repo")"
   record "$h.base_repos_untouched" yes "$(on "$h" "dnf -q repolist 2>/dev/null | awk 'NR>1 {print \$1}' | grep -qx baseos && echo yes || echo no")"
 done
+# Counters restart with every ruleset load: make the flows happen first (signed metadata refresh).
+for h in ca-b edge-gw-b; do
+  record "$h.grafana_repo_reachable_over_wg0" yes "$(on "$h" "dnf -y -q --disablerepo='*' --enablerepo=cloud-ref-grafana --refresh makecache >/dev/null 2>&1 && echo yes || echo no")"
+done
 for c in edge-gw-a:cab_to_repo edge-gw-a:edgeb_to_repo edge-gw-b:cab_to_repo; do
   record "${c%%:*}.counter_${c##*:}_counted" yes "$(on "${c%%:*}" "nft list counter inet msp-edge ${c##*:} | awk '/packets/ {print (\$2 > 0) ? \"yes\" : \"no\"}'")"
 done

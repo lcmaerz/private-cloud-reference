@@ -28,6 +28,10 @@ edge_internal_flows:
 edge_dns_recursive:
   - { vlan: 101, address: 10.90.101.13 }
 
+# alloy-gw-a scrapes pve-site-a's node exporter over the host's wg0 peer link (hostplane-metrics).
+edge_host_scrapes:
+  - { name: host_metrics, vlan: 101, src: 10.90.101.10, dst: [10.90.254.21], port: 9100 }
+
 # Inter-site flows over wg0 (card sec-receivers): dir out = from this site's VLAN into the
 # tunnel, in = from the tunnel into this site's VLAN. The far ends become AllowedIPs of the
 # other gateway's peer (bootstrap-edge.yml). Site B lists the same flows mirrored.

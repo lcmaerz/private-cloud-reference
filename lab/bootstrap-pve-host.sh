@@ -17,6 +17,8 @@
 #   bootstrap-pve-host.sh audit-upload      Host journals to audit-sink-b (both sites)
 #   bootstrap-pve-host.sh pbs-tenants       pbs-b tenant namespaces, tokens, retention (Site B)
 #   bootstrap-pve-host.sh pbs-storage       per-tenant PBS storages + jobs (secrets on stdin)
+#   bootstrap-pve-host.sh host-metrics      wg-metrics to the site's edge gateway, node exporter + PVE status
+#                                           (Site B also pbs-b and audit-sink-b; card hostplane-metrics)
 #   bootstrap-pve-host.sh status   Show what the stages have set up
 #
 # Settings (environment):
@@ -38,6 +40,8 @@
 #   ROTATE_FORCE         rotate-tokens: 1 rotates every kit token regardless of expiry
 #   TEMPLATE_VMID        template: default 8190 (site A) / 8290 (site B)
 #   TEMPLATE_IMAGE       template: pin a dated GenericCloud file name; default: newest dated build
+#   EDGE_WG_PUBKEY, EDGE_WG_ENDPOINT
+#                        host-metrics: the site's edge gateway (wg0 public key, ip:port); push-stage.sh sets them
 #
 # wg-oob rollback: systemctl disable --now wg-quick@wg-oob
 # firewall rollback: automatic unless firewall-confirm runs in time; manual:
@@ -58,6 +62,14 @@ FW_MARKER="# Managed by bootstrap-pve-host.sh (stage firewall)"
 HP_BRIDGE="vmbr91"
 HP_NET="10.90.252.0/24"
 HP_HOST_IP="10.90.252.1"
+# Host metrics (card hostplane-metrics): each host is a wg0 peer of its own site's edge gateway
+# (peer class 10.90.254.2x) and exposes node_exporter there to its site's collector only.
+HM_IF="wg-metrics"
+HM_PORT=9100
+EDGE_WG_PUBKEY="${EDGE_WG_PUBKEY:-}"
+EDGE_WG_ENDPOINT="${EDGE_WG_ENDPOINT:-}"
+hm_addr() { case "$(site_name)" in site-a) echo 10.90.254.21 ;; site-b) echo 10.90.254.22 ;; esac; }
+hm_collector() { case "$(site_name)" in site-a) echo 10.90.101.10 ;; site-b) echo 10.90.201.10 ;; esac; }
 # wg-oob host-to-host peer (E-01), filled in by push-stage.sh from the other host.
 SITE_PEER_PUBKEY="${SITE_PEER_PUBKEY:-}"
 SITE_PEER_ENDPOINT="${SITE_PEER_ENDPOINT:-}"
@@ -84,6 +96,7 @@ usage: bootstrap-pve-host.sh <stage>
   audit-upload       Host journals -> audit-sink-b (systemd-journal-upload), both sites
   pbs-tenants        Site B only: pbs-b namespaces, per-host users, per-tenant tokens, retention jobs
   pbs-storage        Per-tenant PBS storages + daily jobs; token secrets on stdin (pbs-keys.sh)
+  host-metrics       wg-metrics peer of the edge gateway, node exporter + PVE status (needs EDGE_WG_PUBKEY, EDGE_WG_ENDPOINT)
   rotate-tokens      New secret + expiry for kit tokens expiring within ROTATE_WITHIN_DAYS (14), ROTATE_FORCE=1: all
   status             Show what the stages have set up
 EOF
@@ -371,6 +384,7 @@ FW
     printf 'IN ACCEPT -i %s -p udp -dport %s # wg-oob transport\n' "$wan" "$WG_OOB_PORT"
     printf 'IN ACCEPT -i %s -source %s -p tcp -dport 8006 # PVE API, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
     printf 'IN ACCEPT -i %s -source %s -p tcp -dport 22 # SSH, operator only\n' "$WG_OOB_IF" "$OPERATOR_WG_IP"
+    printf 'IN ACCEPT -i %s -source %s -p tcp -dport %s # node exporter, site collector only (hostplane-metrics)\n' "$HM_IF" "$(hm_collector)" "$HM_PORT"
     if [[ "$(site_name)" == site-b ]]; then
       # Site B host plane (E-01): host-plane VMs update through apt-cacher-ng and take time
       # from the host; nothing else of theirs reaches the host.
@@ -816,12 +830,15 @@ table inet msp_oob {
         type filter hook forward priority filter + 10; policy accept;
         # policy accept + scoping: if br_netfilter pushes bridged guest frames through this
         # hook, a blanket drop would cut every guest on the host.
-        iifname != { "wg-oob", "vmbr91" } oifname != { "wg-oob", "vmbr91" } accept
+        iifname != { "wg-oob", "vmbr91", "wg-metrics" } oifname != { "wg-oob", "vmbr91", "wg-metrics" } accept
         ct state established,related accept
         ct state invalid drop
         iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.20 tcp dport 8007  accept
         iifname "wg-oob" ip saddr 10.90.253.1  ip daddr 10.90.252.21 tcp dport 19532 accept
         iifname "wg-oob" ip saddr 10.90.253.10 ip daddr 10.90.252.20 tcp dport 8007  accept
+        # obs-core-b scrapes the host-plane VMs' node exporters through edge-gw-b's wg0 peer
+        # link (hostplane-metrics); one port, counted.
+        iifname "wg-metrics" ip saddr 10.90.201.10 ip daddr { 10.90.252.20, 10.90.252.21 } tcp dport 9100 counter accept
         counter log prefix "msp_oob drop: " drop
     }
 }
@@ -835,20 +852,23 @@ NFT
 Description=Host-plane forward rules (msp_oob)
 # Per-interface forwarding lives on the interface: a restart of wg-quick@wg-oob recreates
 # wg-oob with forwarding=0 (F-28). PartOf + WantedBy make every wg-oob (re)start set it again.
-After=network-online.target proxmox-firewall.service wg-quick@wg-oob.service
+After=network-online.target proxmox-firewall.service wg-quick@wg-oob.service wg-quick@wg-metrics.service
 Wants=network-online.target
-PartOf=wg-quick@wg-oob.service
+PartOf=wg-quick@wg-oob.service wg-quick@wg-metrics.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f $MSP_OOB_NFT
 ExecStartPost=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=1 net.ipv4.conf.$HP_BRIDGE.forwarding=1
+# wg-metrics (hostplane-metrics) exists only after that stage: '-' tolerates its absence.
+ExecStartPost=-/usr/sbin/sysctl -w net.ipv4.conf.wg-metrics.forwarding=1
 ExecReload=/usr/sbin/nft -f $MSP_OOB_NFT
 ExecStop=/usr/sbin/sysctl -w net.ipv4.conf.wg-oob.forwarding=0 net.ipv4.conf.$HP_BRIDGE.forwarding=0
+ExecStop=-/usr/sbin/sysctl -w net.ipv4.conf.wg-metrics.forwarding=0
 
 [Install]
-WantedBy=multi-user.target wg-quick@wg-oob.service
+WantedBy=multi-user.target wg-quick@wg-oob.service wg-quick@wg-metrics.service
 UNIT
   if ! cmp -s "$tmp" "$MSP_OOB_UNIT" 2>/dev/null; then install -m 0644 "$tmp" "$MSP_OOB_UNIT"; systemctl daemon-reload; changed=1; fi
   rm -f "$tmp"
@@ -917,6 +937,7 @@ hp_fw() { # vmid ip role -> <vmid>.fw (guest firewall, before first boot)
         printf 'IN ACCEPT -source %s -p tcp -dport 19532 # pve-site-b journal upload\n' "$HP_HOST_IP" ;;
     esac
     printf 'IN ACCEPT -source %s -p tcp -dport 22 # host-admin SSH from pve-site-b only\n' "$HP_HOST_IP"
+    printf 'IN ACCEPT -source 10.90.201.10 -p tcp -dport %s # node exporter for obs-core-b (hostplane-metrics, via msp_oob)\n' "$HM_PORT"
     printf 'OUT ACCEPT -dest %s -p tcp -dport 3142 # apt-cacher-ng\n' "$HP_HOST_IP"
     printf 'OUT ACCEPT -dest %s -p udp -dport 123 # NTP\n' "$HP_HOST_IP"
   } > "$tmp"
@@ -1706,6 +1727,222 @@ Check from the workstation: lab/verify/template-check.sh $site
 NEXT
 }
 
+# --- host-metrics: hosts and host plane in Prometheus (card hostplane-metrics) ---------------
+# The hosts are not on any guest VLAN (F-22) and vmbr91 is routed only to wg-oob (E-01), so each
+# host joins its own site's edge gateway as a wg0 peer of its own class (10.90.254.21 Site A,
+# .22 Site B): a client-only tunnel wg-metrics whose only AllowedIP is the site's collector.
+# Debian's prometheus-node-exporter listens on the tunnel address; the host firewall admits the
+# collector only (firewall stage). The edge gateway forwards collector -> :9100 only (counted)
+# and drops anything the host sends that is not a reply. On Site B obs-core-b also scrapes pbs-b
+# and audit-sink-b through this link: msp_oob forwards wg-metrics -> vmbr91 for :9100 only.
+# A textfile adds PVE status: kit unit state, guests, storage use, WireGuard handshake ages.
+hm_units() {
+  printf '%s\n' pveproxy.service pvedaemon.service pvestatd.service proxmox-firewall.service chrony.service \
+    wg-quick@wg-oob.service wg-quick@wg-metrics.service prometheus-node-exporter.service systemd-journal-upload.service
+  [[ "$(site_name)" == site-b ]] && printf '%s\n' msp-oob.service apt-cacher-ng.service
+  return 0
+}
+
+hm_textfile_script() { # units... -> /usr/local/sbin/cloud-ref-host-metrics on stdout
+  cat <<'HEAD'
+#!/bin/bash
+# Managed by bootstrap-pve-host.sh (stage host-metrics). Every minute: PVE status for the node
+# exporter's textfile collector (atomic rename). Labels carry storage names and WireGuard
+# allowed-ips, never keys.
+set -u
+d=/var/lib/prometheus/node-exporter
+t=$(mktemp "$d/.cloud-ref.XXXXXX")
+{
+  echo '# TYPE cloud_ref_unit_active gauge'
+  echo '# TYPE cloud_ref_unit_failed gauge'
+HEAD
+  printf '  for u in %s; do\n' "$*"
+  cat <<'BODY'
+    s=$(systemctl is-active "$u" 2>/dev/null)
+    echo "cloud_ref_unit_active{unit=\"$u\"} $([ "$s" = active ] && echo 1 || echo 0)"
+    echo "cloud_ref_unit_failed{unit=\"$u\"} $([ "$s" = failed ] && echo 1 || echo 0)"
+  done
+  echo '# TYPE cloud_ref_pve_info gauge'
+  echo "cloud_ref_pve_info{version=\"$(pveversion | sed -n 's#^pve-manager/\([^ ]*\).*#\1#p')\"} 1"
+  echo '# TYPE cloud_ref_pve_guests gauge'
+  qm list 2>/dev/null | awk 'NR > 1 {n[$3]++} END {for (s in n) printf "cloud_ref_pve_guests{kind=\"qemu\",state=\"%s\"} %d\n", s, n[s]}'
+  echo '# TYPE cloud_ref_pve_storage_bytes gauge'
+  pvesm status 2>/dev/null | awk 'NR > 1 && $3 == "active" {printf "cloud_ref_pve_storage_bytes{storage=\"%s\",kind=\"total\"} %d\ncloud_ref_pve_storage_bytes{storage=\"%s\",kind=\"used\"} %d\n", $1, $4 * 1024, $1, $5 * 1024}'
+  echo '# TYPE cloud_ref_wg_handshake_age_seconds gauge'
+  now=$(date +%s)
+  for i in wg-oob wg-metrics; do
+    wg show "$i" dump 2>/dev/null | awk -v i="$i" -v now="$now" 'NR > 1 {split($4, a, ","); age = ($5 > 0) ? now - $5 : -1; printf "cloud_ref_wg_handshake_age_seconds{iface=\"%s\",peer=\"%s\"} %d\n", i, a[1], age}'
+  done
+} > "$t"
+chmod 0644 "$t"
+mv -f "$t" "$d/cloud-ref.prom"
+BODY
+}
+
+hm_vm_cfg() { # role ip -> script for a host-plane VM (node exporter on its own address + textfile)
+  cat <<CFG
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+if ! dpkg-query -W -f='\${Status}' prometheus-node-exporter 2>/dev/null | grep -q 'install ok installed'; then
+  # No start before it is bound to this VM's address (Debian starts services on install).
+  printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 0755 /usr/sbin/policy-rc.d
+  apt-get install -y -q --no-install-recommends prometheus-node-exporter >/dev/null || { rm -f /usr/sbin/policy-rc.d; exit 1; }
+  rm -f /usr/sbin/policy-rc.d; echo "installed node exporter"
+fi
+want="ARGS='--web.listen-address=$2:$HM_PORT --collector.textfile.directory=/var/lib/prometheus/node-exporter'"
+if [ "\$(cat /etc/default/prometheus-node-exporter 2>/dev/null)" != "\$want" ]; then
+  printf '%s\n' "\$want" > /etc/default/prometheus-node-exporter; systemctl restart prometheus-node-exporter; echo "node exporter on $2:$HM_PORT"
+fi
+install -d -m 0755 /var/lib/prometheus/node-exporter
+cat > /usr/local/sbin/cloud-ref-hp-metrics.new <<'SCRIPT'
+#!/bin/bash
+# Managed by bootstrap-pve-host.sh (stage host-metrics): $1 status for the node exporter's textfile.
+set -u
+d=/var/lib/prometheus/node-exporter
+t=\$(mktemp "\$d/.cloud-ref.XXXXXX")
+{
+  echo '# TYPE cloud_ref_unit_active gauge'
+  for u in $( [ "$1" = pbs-b ] && echo proxmox-backup.service proxmox-backup-proxy.service || echo systemd-journal-remote.socket systemd-journal-remote.service ) prometheus-node-exporter.service systemd-timesyncd.service; do
+    echo "cloud_ref_unit_active{unit=\"\$u\"} \$([ "\$(systemctl is-active "\$u")" = active ] && echo 1 || echo 0)"
+  done
+SCRIPT
+if [ "$1" = pbs-b ]; then
+  cat >> /usr/local/sbin/cloud-ref-hp-metrics.new <<'SCRIPT'
+  echo '# TYPE cloud_ref_pbs_datastore_bytes gauge'
+  p=\$(proxmox-backup-manager datastore list --output-format json 2>/dev/null | python3 -c 'import json,sys; print(next((d["path"] for d in json.load(sys.stdin) if d["name"] == "cloud-ref"), ""))')
+  [ -n "\$p" ] && df -B1 --output=size,used "\$p" | awk 'NR == 2 {printf "cloud_ref_pbs_datastore_bytes{kind=\"total\"} %d\ncloud_ref_pbs_datastore_bytes{kind=\"used\"} %d\n", \$1, \$2}'
+SCRIPT
+else
+  cat >> /usr/local/sbin/cloud-ref-hp-metrics.new <<'SCRIPT'
+  # Newest write per uploading host: a host whose audit upload stalls shows a growing age.
+  echo '# TYPE cloud_ref_audit_last_write_age_seconds gauge'
+  now=\$(date +%s)
+  for f in /var/log/journal/remote/remote-*.journal; do
+    [ -e "\$f" ] || continue
+    h=\$(basename "\$f" .journal); h=\${h#remote-}; h=\${h%%@*}
+    echo "\$h \$(stat -c %Y "\$f")"
+  done | sort -k1,1 -k2,2nr | awk -v now="\$now" '!seen[\$1]++ {printf "cloud_ref_audit_last_write_age_seconds{remote=\"%s\"} %d\n", \$1, now - \$2}'
+SCRIPT
+fi
+cat >> /usr/local/sbin/cloud-ref-hp-metrics.new <<'SCRIPT'
+} > "\$t"
+chmod 0644 "\$t"
+mv -f "\$t" "\$d/cloud-ref.prom"
+SCRIPT
+chmod 0755 /usr/local/sbin/cloud-ref-hp-metrics.new
+cmp -s /usr/local/sbin/cloud-ref-hp-metrics.new /usr/local/sbin/cloud-ref-hp-metrics 2>/dev/null \
+  && rm -f /usr/local/sbin/cloud-ref-hp-metrics.new \
+  || { mv -f /usr/local/sbin/cloud-ref-hp-metrics.new /usr/local/sbin/cloud-ref-hp-metrics; echo "textfile script"; }
+printf '[Unit]\nDescription=cloud-ref: host-plane status for the node exporter\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/cloud-ref-hp-metrics\n' > /etc/systemd/system/cloud-ref-hp-metrics.service
+printf '[Unit]\nDescription=cloud-ref: host-plane status every minute\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/cloud-ref-hp-metrics.timer
+systemctl daemon-reload
+systemctl enable --now cloud-ref-hp-metrics.timer >/dev/null 2>&1
+systemctl start cloud-ref-hp-metrics.service
+systemctl enable --now prometheus-node-exporter >/dev/null 2>&1
+for i in \$(seq 1 20); do curl -fs "http://$2:$HM_PORT/metrics" | grep -q '^cloud_ref_unit_active' && break; sleep 1; done
+echo "exporter=\$(curl -fs "http://$2:$HM_PORT/metrics" | grep -c '^cloud_ref_')"
+CFG
+}
+
+stage_host_metrics() {
+  require_root
+  require_pve
+  local site addr coll
+  site=$(site_name); addr=$(hm_addr); coll=$(hm_collector)
+  [[ "$site" == site-a || "$site" == site-b ]] || die "unknown site (WG_OOB_ADDR)"
+  valid_key "$EDGE_WG_PUBKEY" || die "EDGE_WG_PUBKEY is missing or not a WireGuard public key (push-stage.sh reads lab/workstation/keys/edge-gw-*.wg0.pub)"
+  [[ "$EDGE_WG_ENDPOINT" =~ ^[0-9.]+:[0-9]+$ ]] || die "EDGE_WG_ENDPOINT must be ip:port of the edge gateway's wg0"
+  grep -q -- "-i $HM_IF -source $coll -p tcp -dport $HM_PORT" "/etc/pve/nodes/$(hostname -s)/host.fw" 2>/dev/null \
+    || log WARN "host.fw has no $HM_IF rule yet: re-run the firewall stage (and firewall-confirm) so the collector can scrape"
+  ensure_pkg wireguard-tools curl
+
+  # wg-metrics: client only, key generated here, the gateway its only peer.
+  install -d -m 700 "$WG_DIR"
+  local key="$WG_DIR/$HM_IF.key" conf="$WG_DIR/$HM_IF.conf" tmp changed=0
+  [[ -s "$key" ]] || { (umask 077; wg genkey > "$key"); log OK "generated $key"; }
+  tmp=$(mktemp)
+  cat > "$tmp" <<CONF
+# Managed by bootstrap-pve-host.sh (stage host-metrics). Peer of the site's edge gateway on wg0
+# (peer class 10.90.254.2x): the collector is the only AllowedIP, so nothing else is routed here.
+[Interface]
+Address = $addr/32
+PostUp = wg set %i private-key $key
+
+[Peer]
+PublicKey = $EDGE_WG_PUBKEY
+Endpoint = $EDGE_WG_ENDPOINT
+AllowedIPs = $coll/32
+PersistentKeepalive = 25
+CONF
+  if ! cmp -s "$tmp" "$conf" 2>/dev/null; then install -m 600 "$tmp" "$conf"; changed=1; fi
+  rm -f "$tmp"
+  systemctl enable wg-quick@$HM_IF >/dev/null 2>&1
+  if (( changed )) || ! systemctl is-active --quiet wg-quick@$HM_IF; then
+    systemctl restart wg-quick@$HM_IF
+    log OK "$HM_IF up: $addr -> $EDGE_WG_ENDPOINT, AllowedIPs $coll/32"
+  fi
+  [[ "$(wg show $HM_IF peers)" == "$EDGE_WG_PUBKEY" ]] || die "$HM_IF does not have exactly the gateway as peer"
+
+  # Node exporter (Debian's package, not the Grafana repo) on the tunnel address only.
+  # Debian starts a freshly installed service at once, and node_exporter's default listens on
+  # every address (tailscale0 is open on these hosts, ASM-08): block starts during the install
+  # (policy-rc.d) and start it only once it is bound to the tunnel address.
+  if ! dpkg-query -W -f='${Status}' prometheus-node-exporter 2>/dev/null | grep -q 'install ok installed'; then
+    [[ -e /usr/sbin/policy-rc.d ]] && die "/usr/sbin/policy-rc.d exists already: not overriding it"
+    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 0755 /usr/sbin/policy-rc.d
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends prometheus-node-exporter >/dev/null \
+      || { rm -f /usr/sbin/policy-rc.d; die "installing prometheus-node-exporter failed"; }
+    rm -f /usr/sbin/policy-rc.d
+    log OK "installed prometheus-node-exporter (not started)"
+  fi
+  local want="ARGS='--web.listen-address=$addr:$HM_PORT --collector.textfile.directory=/var/lib/prometheus/node-exporter'"
+  install -d -m 0755 /etc/systemd/system/prometheus-node-exporter.service.d /var/lib/prometheus/node-exporter
+  tmp=$(mktemp)
+  printf '# Managed by bootstrap-pve-host.sh (stage host-metrics)\n[Unit]\nAfter=wg-quick@%s.service\nWants=wg-quick@%s.service\n[Service]\nRestart=always\nRestartSec=10\n' "$HM_IF" "$HM_IF" > "$tmp"
+  changed=0
+  if ! cmp -s "$tmp" /etc/systemd/system/prometheus-node-exporter.service.d/cloud-ref.conf 2>/dev/null; then
+    install -m 0644 "$tmp" /etc/systemd/system/prometheus-node-exporter.service.d/cloud-ref.conf; systemctl daemon-reload; changed=1
+  fi
+  if [[ "$(cat /etc/default/prometheus-node-exporter 2>/dev/null)" != "$want" ]]; then printf '%s\n' "$want" > /etc/default/prometheus-node-exporter; changed=1; fi
+  hm_textfile_script $(hm_units) > "$tmp"
+  if ! cmp -s "$tmp" /usr/local/sbin/cloud-ref-host-metrics 2>/dev/null; then install -m 0755 "$tmp" /usr/local/sbin/cloud-ref-host-metrics; log OK "textfile script"; fi
+  printf '# Managed by bootstrap-pve-host.sh (stage host-metrics)\n[Unit]\nDescription=cloud-ref: PVE status for the node exporter\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/cloud-ref-host-metrics\n' > "$tmp"
+  cmp -s "$tmp" /etc/systemd/system/cloud-ref-host-metrics.service 2>/dev/null || { install -m 0644 "$tmp" /etc/systemd/system/cloud-ref-host-metrics.service; systemctl daemon-reload; }
+  printf '# Managed by bootstrap-pve-host.sh (stage host-metrics)\n[Unit]\nDescription=cloud-ref: PVE status every minute\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n' > "$tmp"
+  cmp -s "$tmp" /etc/systemd/system/cloud-ref-host-metrics.timer 2>/dev/null || { install -m 0644 "$tmp" /etc/systemd/system/cloud-ref-host-metrics.timer; systemctl daemon-reload; }
+  rm -f "$tmp"
+  systemctl enable --now cloud-ref-host-metrics.timer >/dev/null 2>&1
+  systemctl start cloud-ref-host-metrics.service
+  systemctl enable prometheus-node-exporter >/dev/null 2>&1
+  if (( changed )) || ! systemctl is-active --quiet prometheus-node-exporter; then systemctl restart prometheus-node-exporter; fi
+  # Read the page first: with pipefail, `curl | grep -q` fails whenever grep stops early (SIGPIPE).
+  local i page=""
+  for i in $(seq 1 20); do page=$(curl -fs "http://$addr:$HM_PORT/metrics" || true); [[ "$page" == *cloud_ref_pve_info* ]] && break; sleep 1; done
+  [[ "$page" == *cloud_ref_pve_info* ]] || die "node exporter does not answer on $addr:$HM_PORT"
+  [[ "$(ss -Hltn "sport = :$HM_PORT" | awk '{print $4}' | sort -u)" == "$addr:$HM_PORT" ]] || die "node exporter listens elsewhere than $addr:$HM_PORT"
+  log OK "node exporter on $addr:$HM_PORT only, PVE textfile every minute"
+
+  if [[ "$site" == site-b ]]; then
+    ensure_msp_oob
+    [[ "$(sysctl -n net.ipv4.conf.$HM_IF.forwarding)" == 1 ]] || die "forwarding is off on $HM_IF (msp-oob)"
+    local vmid name ip mem cores disk extra r
+    while IFS=: read -r vmid name ip mem cores disk extra; do
+      hp_fw "$vmid" "$ip" "$name"
+      r=$(hm_vm_cfg "$name" "$ip" | hp_ssh "$ip") || die "$name: node exporter setup failed"
+      [[ "$(printf '%s\n' "$r" | sed -n 's/^exporter=//p')" =~ ^[1-9] ]] || die "$name: exporter has no cloud-ref metrics ($(printf '%s' "$r" | tr '\n' ' '))"
+      log OK "$name: node exporter on $ip:$HM_PORT (obs-core-b only: guest firewall + msp_oob)"
+    done < <(hp_vms)
+  fi
+
+  cat <<NEXT
+[OK] host-metrics stage done on $(hostname -s): $HM_IF $addr, node exporter :$HM_PORT for $coll
+     public key: $(wg show $HM_IF public-key)
+Next (workstation): push-stage.sh stores the key in lab/workstation/keys/; then
+  set -a; . ./.env; set +a; ansible-playbook playbooks/bootstrap-edge.yml   (gateway peer)
+  ansible-playbook playbooks/edge-gw.yml; ansible-playbook playbooks/obs.yml
+NEXT
+}
+
 stage_status() {
   require_root
   if ip link show "$WG_OOB_IF" >/dev/null 2>&1; then
@@ -1782,6 +2019,7 @@ case "${1:-}" in
   audit-upload) stage_audit_upload ;;
   pbs-tenants) stage_pbs_tenants ;;
   pbs-storage) stage_pbs_storage ;;
+  host-metrics) stage_host_metrics ;;
   status) stage_status ;;
   -h|--help) usage ;;
   *) usage >&2; exit 2 ;;

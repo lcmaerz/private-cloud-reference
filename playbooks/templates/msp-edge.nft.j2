@@ -17,7 +17,7 @@ table inet msp-edge {
   # Named counters for the drills (Test 2 step 6: the gateway layer must count the drops).
   counter input_drop {}
   counter forward_drop {}
-{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) + (edge_intersite_flows | default([])) %}
+{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) + (edge_intersite_flows | default([])) + (edge_host_scrapes | default([])) %}
   counter {{ f.name }} {}
 {% endfor %}
 {% for v in edge_vlans %}
@@ -72,6 +72,11 @@ table inet msp-edge {
 {%   else %}
     iifname "wg0" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
 {%   endif %}
+{% endfor %}
+    # The site collector scrapes the PVE host (and Site B's host plane behind it) through the
+    # host's wg0 peer link, node exporter port only (hostplane-metrics). The host starts nothing.
+{% for f in edge_host_scrapes | default([]) %}
+    iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname "wg0" ip daddr { {{ f.dst | join(', ') }} } tcp dport {{ f.port }} counter name "{{ f.name }}" accept
 {% endfor %}
     # Zero direct workload egress (INV-05): every other path is counted and dropped.
 {% for v in edge_vlans %}

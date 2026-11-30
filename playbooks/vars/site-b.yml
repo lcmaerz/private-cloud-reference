@@ -12,6 +12,11 @@ edge_wan_egress:
   # obs-core-b's pager sink to ntfy.sh (alert-paging), pinned addresses only.
   - { name: ntfy_b, vlan: 201, src: 10.90.201.10, dst: "{{ ntfy_ips }}", proto: tcp, port: 443 }
 
+# obs-core-b scrapes pve-site-b, pbs-b and audit-sink-b over the host's wg0 peer link
+# (hostplane-metrics; the host forwards to vmbr91 through msp_oob).
+edge_host_scrapes:
+  - { name: host_metrics, vlan: 201, src: 10.90.201.10, dst: [10.90.254.22, 10.90.252.20, 10.90.252.21], port: 9100 }
+
 # Inter-site flows over wg0 (card sec-receivers), mirrored from vars/site-a.yml.
 edge_intersite_flows:
   - { name: alloy_to_obs, dir: in, vlan: 201, src: 10.90.101.10, dst: 10.90.201.10, proto: tcp, port: 443 }
