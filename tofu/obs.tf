@@ -16,9 +16,7 @@ locals {
   # Dead-man monitor (obs-metrics): hc-ping.com's addresses, the only internet destination of
   # alloy-gw-a and obs-core-b. Keep in sync with playbooks/vars/deadman.yml.
   deadman_ips = "159.69.66.229,176.9.71.146,178.63.26.145,188.40.122.95"
-  # Paging channel (alert-paging): ntfy.sh's addresses, obs-core-b only. Keep in sync with
-  # playbooks/vars/deadman.yml.
-  ntfy_ips = "129.212.146.227,144.126.249.138,159.203.148.75"
+  # Paging channel (ntfy-selfhost): the self-hosted ntfy box, publish port 8443, obs-core-b only.
 }
 
 resource "proxmox_virtual_environment_vm" "alloy_gw_a" {
@@ -198,7 +196,7 @@ module "obs_core_b_firewall" {
     { type = "in", proto = "tcp", dport = "22", source = local.obs_core_b.gw, comment = "SSH via edge-gw-b (Ansible jump)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.201.12", comment = "step-ca ca-b" },
     { type = "out", proto = "tcp", dport = "443", dest = local.deadman_ips, comment = "dead-man pings (hc-ping.com)" },
-    { type = "out", proto = "tcp", dport = "443", dest = local.ntfy_ips, comment = "paging (ntfy.sh)" },
+    { type = "out", proto = "tcp", dport = "8443", dest = var.ntfy_public_ip, comment = "paging (self-hosted ntfy)" },
     { type = "out", proto = "tcp", dport = "9100", dest = "10.90.254.22,10.90.252.20,10.90.252.21", comment = "scrape pve-site-b, pbs-b, audit-sink-b (host's wg0 peer link)" },
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (over wg0)" },
     { type = "out", proto = "udp", dport = "53", dest = local.obs_core_b.gw, comment = "DNS on edge-gw-b" },

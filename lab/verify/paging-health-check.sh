@@ -6,8 +6,8 @@
 # Setup: the paging check's ping URL is root 0600 on obs-core-b only; the probe timer runs and
 # its last runs passed; a forced round trip publishes a priority-1 "probe" message that is
 # readable on the topic; the monitor's four checks are up.
-# Break: on edge-gw-b a temporary table (inet cr_paging) drops obs-core-b's traffic to ntfy.sh's
-# pinned addresses (nothing else; a transient timer removes it after 10 minutes). Expected:
+# Break: on edge-gw-b a temporary table (inet cr_paging) drops obs-core-b's traffic to the ntfy
+# box's address (nothing else; a transient timer removes it after 10 minutes). Expected:
 # cloud-ref-paging goes down within 150 s (it pages by email) while the three dead-man checks
 # stay up; a real alert raised meanwhile fails delivery (logged, 503 to Alertmanager).
 # Heal: Alertmanager's retry delivers that alert to the topic late; the sink's state recovers;
@@ -53,9 +53,7 @@ except Exception as e:
 }
 hc_status() { hc | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 ntfy_find() { # since title-or-tag -> "time priority" of the first match on the topic
-  security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null \
-    | python3 -I -c 'import sys; print("url = \"https://ntfy.sh/%s/json?poll=1&since=%s\"" % (sys.stdin.read().strip(), sys.argv[1]))' "$1" \
-    | curl -fsS -m 20 -K - 2>/dev/null | CR_T="$2" python3 -I -c '
+  "$here/ntfy-poll.sh" "$1" | CR_T="$2" python3 -I -c '
 import json, os, sys
 for l in sys.stdin:
     try: m = json.loads(l)
@@ -78,8 +76,8 @@ i=0; st=""
 while [ $i -lt 20 ]; do st=$(hc); [ "$st" = "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" ] && break; pause 10; i=$((i + 1)); done
 record "monitor.all_up_before" "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" "$st"
 
-echo "==> Break: obs-core-b cannot reach ntfy.sh"
-ips=$(python3 -I -c 'import re,sys; print(", ".join(re.search(r"ntfy_ips: \[(.*)\]", open(sys.argv[1]).read()).group(1).replace(" ", "").split(",")))' playbooks/vars/deadman.yml)
+echo "==> Break: obs-core-b cannot reach the ntfy box"
+ips=$(sed -n 's/^NTFY_PUBLIC_IP=//p' .env)
 t0=$(date +%s)
 on edge-gw-b "nft -f - <<'EOF'
 table inet cr_paging {
@@ -90,7 +88,7 @@ table inet cr_paging {
 }
 EOF
 systemd-run --unit cloud-ref-paging-safety --on-active=600 /usr/sbin/nft delete table inet cr_paging >/dev/null 2>&1 || true" >/dev/null
-inplace=$(on obs-core-b "curl -s -o /dev/null -m 6 --resolve ntfy.sh:443:${ips%%,*} https://ntfy.sh/v1/health && echo no || echo yes")
+inplace=$(on obs-core-b "curl -s -o /dev/null -m 6 --cacert /etc/cloud-ref/ntfy/ca.crt --resolve cloud-ref-ntfy:8443:$ips https://cloud-ref-ntfy:8443/v1/health && echo no || echo yes")
 record "break.in_place" yes "$inplace"
 if [ "$inplace" != yes ]; then heal; echo "==> cut not in place: aborting"; exit 1; fi
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)

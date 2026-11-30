@@ -50,13 +50,36 @@ otelcol.receiver.loki "app" {
 // Node metrics (obs-metrics) go the same way as the app logs: OTLP to the tenant's own port.
 // The gateway sets tenant_id/data_class/site; anything the agent labels is overwritten.
 prometheus.exporter.unix "node" {
-  set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname"]
+  // textfile: unit state and log-source readability (cloud-ref-textfile-metrics, F-56).
+  set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname", "textfile"]
+  textfile {
+    directory = "/var/lib/cloud-ref/textfile"
+  }
 }
 
 prometheus.scrape "node" {
   targets         = prometheus.exporter.unix.node.targets
   scrape_interval = "30s"
   forward_to      = [otelcol.receiver.prometheus.node.receiver]
+}
+
+// The agent's own file/journal source metrics (size vs read position per file): a source the
+// agent cannot follow shows as a growing gap (alert LogSourceLagging). Nothing else of Alloy's.
+prometheus.exporter.self "agent" {}
+
+prometheus.scrape "agent" {
+  targets         = prometheus.exporter.self.agent.targets
+  scrape_interval = "30s"
+  forward_to      = [prometheus.relabel.agent.receiver]
+}
+
+prometheus.relabel "agent" {
+  rule {
+    source_labels = ["__name__"]
+    action        = "keep"
+    regex         = "loki_source_file_(file|read)_bytes_total|loki_source_file_files_active_total|loki_source_journal_target_lines_total"
+  }
+  forward_to = [otelcol.receiver.prometheus.node.receiver]
 }
 
 otelcol.receiver.prometheus "node" {

@@ -104,9 +104,7 @@ if [ "${1:-}" = --drill ]; then
   echo "    waiting for the page (alert after ~3-4 min: no sample for 3 min, then 1 min pending)"
   i=0; m=""
   while [ $i -lt 60 ]; do
-    m=$(security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null \
-      | python3 -I -c 'import sys; print("url = \"https://ntfy.sh/%s/json?poll=1&since=%s\"" % (sys.stdin.read().strip(), sys.argv[1]))' "$t0" \
-      | curl -fsS -m 20 -K - 2>/dev/null | python3 -I -c '
+    m=$("$here/ntfy-poll.sh" "$t0" | python3 -I -c '
 import json, sys
 for l in sys.stdin:
     try: m = json.loads(l)

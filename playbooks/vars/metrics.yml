@@ -6,6 +6,7 @@ metrics_units_role:
   ca: [step-ca.service]
   repo_sync: [cloud-ref-repo-sync.timer]
   repo_serve: [nginx.service]
+  app: [auditd.service, cloud-ref-yara-scan.service, cloud-ref-demo-app.service]
   obs_core: [loki.service, nginx.service, prometheus.service, prometheus-alertmanager.service, grafana-server.service,
              cloud-ref-pager-sink.service, cloud-ref-deadman-forwarder.service, cloud-ref-paging-probe.timer]
 metrics_units: "{{ metrics_units_common + metrics_units_role[cloud_ref.role] }}"

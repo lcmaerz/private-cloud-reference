@@ -3,17 +3,18 @@
 #
 #   lab/verify/alert-paging-check.sh
 #
-# Setup: the topic is root 0600 on obs-core-b only and reaches the pager sink (a dynamic user)
-# as a systemd credential; obs-core-b's way to ntfy.sh is pinned (hypervisor rule = playbook
-# list, edge-gw-b counter). Drill, read back from the topic on the workstation (ntfy's poll API,
-# topic from the Keychain on curl's stdin):
+# Setup (ntfy-selfhost): the pager token is root 0600 on obs-core-b only, equal to the Keychain
+# copy, and reaches the pager sink (a dynamic user) as a systemd credential; obs-core-b reaches
+# the ntfy box only with the pinned certificate, an unpinned client is refused, anonymous
+# publishes are refused. Drill, read back from the box's topic over the tailnet as the
+# read-only phone user (lab/verify/ntfy-poll.sh):
 #  1. a synthetic alert with extra labels and an annotation carrying leak markers (and a test
 #     IBAN) pages FIRING within 60 s with alert name, severity, site, tenant and runbook URL,
 #     and none of the extra content; exactly one journal page line (no duplicates);
 #  2. resolving it pages "resolved" at low priority;
 #  3. the real path: /tmp/canary on tenant-b-app-01 pages CanaryAuditWatch and CanaryYaraHit
 #     for tenant b within 90 s;
-#  4. the topic never appears in obs-core-b's journal.
+#  4. the token never appears in obs-core-b's journal.
 # Pushes to your ntfy topic (the drill's pages are marked CloudRefPagingDrill / canary).
 # Writes evidence/alert-paging-<timestamp>.json (local, gitignored). Bash 3.2.
 set -u
@@ -45,9 +46,7 @@ on() { # inventory host, script -> stdout (root)
 pause() { python3 -I -c 'import sys, time; time.sleep(float(sys.argv[1]))' "$1"; }
 # Messages on the topic since $1 (epoch) -> one JSON object per line (the topic stays off argv).
 ntfy_poll() {
-  security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null \
-    | python3 -I -c 'import sys; print("url = \"https://ntfy.sh/%s/json?poll=1&since=%s\"" % (sys.stdin.read().strip(), sys.argv[1]))' "$1" \
-    | curl -fsS -m 20 -K - 2>/dev/null
+  "$here/ntfy-poll.sh" "$1"
 }
 # First message whose title equals $2 since $1 -> "time priority title|message" (or empty)
 find_msg() {
@@ -69,13 +68,15 @@ am_post() { # json array of alerts -> Alertmanager on obs-core-b's loopback
 }
 
 echo "==> Setup"
-record "topic.root_0600_dir_0700" "root 600 700" "$(on obs-core-b "echo \$(stat -c '%U %a' /etc/cloud-ref/ntfy/topic) \$(stat -c '%a' /etc/cloud-ref/ntfy)")"
-record "topic.matches_keychain" yes "$(security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null | tr -d '\n' | shasum -a 256 | cut -c1-64 | { read -r h; on obs-core-b "[ \"\$(tr -d '\\n' < /etc/cloud-ref/ntfy/topic | sha256sum | cut -c1-64)\" = '$h' ] && echo yes || echo no"; })"
-record "sink.credential_not_in_unit_or_argv" yes "$(on obs-core-b "t=\$(cat /etc/cloud-ref/ntfy/topic); ! systemctl cat cloud-ref-pager-sink | grep -qF \"\$t\" && ! tr '\\0' ' ' < /proc/\$(systemctl show cloud-ref-pager-sink -p MainPID --value)/cmdline | grep -qF \"\$t\" && echo yes || echo no")"
+box_ip=$(sed -n 's/^NTFY_PUBLIC_IP=//p' .env)
+record "token.root_0600_dir_0700" "root 600 700" "$(on obs-core-b "echo \$(stat -c '%U %a' /etc/cloud-ref/ntfy/token) \$(stat -c '%a' /etc/cloud-ref/ntfy)")"
+record "token.matches_keychain" yes "$(security find-generic-password -s cloud-ref-ntfy -a pager-token -w 2>/dev/null | tr -d '\n' | shasum -a 256 | cut -c1-64 | { read -r h; on obs-core-b "[ \"\$(tr -d '\\n' < /etc/cloud-ref/ntfy/token | sha256sum | cut -c1-64)\" = '$h' ] && echo yes || echo no"; })"
+record "sink.credential_not_in_unit_or_argv" yes "$(on obs-core-b "t=\$(cat /etc/cloud-ref/ntfy/token); ! systemctl cat cloud-ref-pager-sink | grep -qF \"\$t\" && ! tr '\\0' ' ' < /proc/\$(systemctl show cloud-ref-pager-sink -p MainPID --value)/cmdline | grep -qF \"\$t\" && echo yes || echo no")"
 record "sink.runs_as_dynamic_user" yes "$(on obs-core-b "u=\$(ps -o user= -p \$(systemctl show cloud-ref-pager-sink -p MainPID --value)); [ \"\$u\" != root ] && echo yes || echo \"no (\$u)\"")"
-want=$(python3 -I -c 'import re,sys; print(",".join(re.search(r"ntfy_ips: \[(.*)\]", open(sys.argv[1]).read()).group(1).replace(" ", "").split(",")))' playbooks/vars/deadman.yml)
-record "pin.tofu_matches_vars" "$want" "$(sed -n 's/^ *ntfy_ips *= *"\(.*\)"/\1/p' tofu/obs.tf)"
-record "pin.obs_core_reaches_ntfy" yes "$(on obs-core-b "curl -s -o /dev/null -m 10 --resolve ntfy.sh:443:${want%%,*} -w '%{http_code}' https://ntfy.sh/v1/health | grep -q '^200' && echo yes || echo no")"
+record "pin.cert_is_the_box_cert" yes "$(on obs-core-b "openssl x509 -in /etc/cloud-ref/ntfy/ca.crt -noout -fingerprint -sha256" | cut -d= -f2 | { read -r f; [ "$f" = "$(openssl x509 -in lab/workstation/ntfy/ca.crt -noout -fingerprint -sha256 | cut -d= -f2)" ] && echo yes || echo no; })"
+record "pin.obs_core_reaches_box_verified" 200 "$(on obs-core-b "curl -s -o /dev/null -m 10 --cacert /etc/cloud-ref/ntfy/ca.crt --resolve cloud-ref-ntfy:8443:$box_ip -w '%{http_code}' https://cloud-ref-ntfy:8443/v1/health")"
+record "pin.wrong_cert_refused" no "$(on obs-core-b "curl -s -o /dev/null -m 10 --resolve cloud-ref-ntfy:8443:$box_ip https://cloud-ref-ntfy:8443/v1/health && echo yes || echo no")"
+record "box.anonymous_publish_refused" 403 "$(on obs-core-b "curl -s -o /dev/null -m 10 --cacert /etc/cloud-ref/ntfy/ca.crt --resolve cloud-ref-ntfy:8443:$box_ip -w '%{http_code}' -d x https://cloud-ref-ntfy:8443/cloud-ref-alerts")"
 c0=$(on edge-gw-b "nft list counter inet msp-edge ntfy_b | awk '/packets/ {print \$2}'")
 
 echo "==> 1. Synthetic alert: paging fields only"
@@ -129,7 +130,7 @@ done
 on tenant-b-app-01 "rm -f /tmp/canary" >/dev/null
 
 echo "==> 4. Hygiene"
-record "journal.no_topic" 0 "$(on obs-core-b "journalctl -q --since @$t0 -o cat | grep -cF -f /etc/cloud-ref/ntfy/topic")"
+record "journal.no_token" 0 "$(on obs-core-b "journalctl -q --since @$t0 -o cat | grep -cF -f /etc/cloud-ref/ntfy/token")"
 record "sink.no_delivery_failures" 0 "$(on obs-core-b "journalctl -q -t cloud-ref-pager --since @$t0 -o cat | grep -c 'ntfy delivery failed'")"
 c1=$(on edge-gw-b "nft list counter inet msp-edge ntfy_b | awk '/packets/ {print \$2}'")
 record "edge.ntfy_b_counter_rose" yes "$([ "${c1:-0}" -gt "${c0:-0}" ] && echo yes || echo no)"

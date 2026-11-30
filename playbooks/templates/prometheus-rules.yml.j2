@@ -60,3 +60,24 @@ groups:
           site: b
         annotations:
           runbook_url: https://runbooks.msp.internal/audit-upload#{{ '{{' }} $labels.remote {{ '}}' }}
+  - name: log-sources
+    rules:
+      # F-56: an agent that cannot read a log source must page, not wait for the next playbook run.
+      # tenant comes from the gateway's tenant_id label (paging field); source in the runbook anchor.
+      - alert: LogSourceUnreadable
+        expr: max by (instance, site, tenant_id, source) (cloud_ref_log_source_readable) == 0
+        for: 1m
+        labels:
+          severity: critical
+          tenant: '{{ '{{' }} $labels.tenant_id {{ '}}' }}'
+        annotations:
+          runbook_url: https://runbooks.msp.internal/log-source#{{ '{{' }} $labels.instance {{ '}}' }}
+      # The effect: the file grows but the agent's read position stays behind (> 1 MiB for 5 min).
+      - alert: LogSourceLagging
+        expr: max by (instance, site, tenant_id, path) (loki_source_file_file_bytes_total - loki_source_file_read_bytes_total) > 1048576
+        for: 5m
+        labels:
+          severity: warning
+          tenant: '{{ '{{' }} $labels.tenant_id {{ '}}' }}'
+        annotations:
+          runbook_url: https://runbooks.msp.internal/log-source#{{ '{{' }} $labels.instance {{ '}}' }}

@@ -152,3 +152,12 @@ variable "edge_b_day0_ssh" {
   type        = bool
   default     = false
 }
+
+variable "ntfy_public_ip" {
+  description = "Public IPv4 of the self-hosted ntfy box (ntfy-selfhost; from .env NTFY_PUBLIC_IP, not in Git: NG-04). obs-core-b's only paging destination."
+  type        = string
+  validation {
+    condition     = can(regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$", var.ntfy_public_ip))
+    error_message = "ntfy_public_ip must be an IPv4 address (NTFY_PUBLIC_IP in .env)."
+  }
+}

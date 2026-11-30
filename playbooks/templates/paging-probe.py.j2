@@ -13,17 +13,23 @@
 import json, os, re, subprocess, sys, time
 
 NTFY_HOST = "{{ ntfy_host }}"
+NTFY_PORT = {{ ntfy_port }}
 NTFY_IPS = "{{ ntfy_ips | join(',') }}"
-TOPIC_FILE = "/etc/cloud-ref/ntfy/topic"
+NTFY_TOPIC = "{{ ntfy_topic }}"
+NTFY_CA = "/etc/cloud-ref/ntfy/ca.crt"
+TOKEN_FILE = "/etc/cloud-ref/ntfy/token"
 SINK_STATE = "/var/lib/cloud-ref-pager-sink/delivery.json"
 STATE = "/var/lib/cloud-ref-paging-probe/state.json"
 RT_EVERY, RT_RETRY, RT_MAX_AGE = 3600, 300, 7200
 
 
 def curl(cfg, out=False):
-    r = subprocess.run(["curl", "-fsS", "-m", "15", "--proto", "=https",
-                        "--resolve", "%s:443:%s" % (NTFY_HOST, NTFY_IPS), "-K", "-"] + ([] if out else ["-o", "/dev/null"]),
-                       input=cfg, capture_output=True, text=True)
+    try:
+        r = subprocess.run(["curl", "-fsS", "-m", "15", "--proto", "=https", "--cacert", NTFY_CA,
+                            "--resolve", "%s:%d:%s" % (NTFY_HOST, NTFY_PORT, NTFY_IPS), "-K", "-"] + ([] if out else ["-o", "/dev/null"]),
+                           input=cfg, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return 124, ""   # hung (F-57): a failure like any other
     return r.returncode, r.stdout
 
 
@@ -41,10 +47,11 @@ def save(st):
     os.replace(tmp, STATE)
 
 
-def round_trip(topic):
+def round_trip(tok):
     now = int(time.time())
     rc, body = curl("\n".join([
-        'url = "https://%s/%s"' % (NTFY_HOST, topic),
+        'url = "https://%s:%d/%s"' % (NTFY_HOST, NTFY_PORT, NTFY_TOPIC),
+        'header = "Authorization: Bearer %s"' % tok,
         'header = "Title: cloud-ref paging probe"',
         'header = "Priority: 1"',
         'header = "Tags: probe"',
@@ -56,7 +63,7 @@ def round_trip(topic):
     except (ValueError, KeyError):
         return "publish gave no message id"
     time.sleep(2)
-    rc, body = curl('url = "https://%s/%s/json?poll=1&since=%d"\n' % (NTFY_HOST, topic, now - 30), out=True)
+    rc, body = curl('url = "https://%s:%d/%s/json?poll=1&since=%d"\nheader = "Authorization: Bearer %s"\n' % (NTFY_HOST, NTFY_PORT, NTFY_TOPIC, now - 30, tok), out=True)
     if rc != 0:
         return "read-back refused (curl %d)" % rc
     for l in body.splitlines():
@@ -71,10 +78,10 @@ def round_trip(topic):
 def main():
     os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
     reasons = []
-    topic = open(TOPIC_FILE).read().strip()
-    if not re.fullmatch(r"cloud-ref-[a-z0-9]{32}", topic):
-        reasons.append("no valid topic")
-    rc, body = curl('url = "https://%s/v1/health"\n' % NTFY_HOST, out=True)
+    tok = open(TOKEN_FILE).read().strip()
+    if not re.fullmatch(r"tk_[a-z0-9]{29}", tok):
+        reasons.append("no valid token")
+    rc, body = curl('url = "https://%s:%d/v1/health"\n' % (NTFY_HOST, NTFY_PORT), out=True)
     try:
         healthy = rc == 0 and json.loads(body).get("healthy") is True
     except ValueError:
@@ -86,7 +93,7 @@ def main():
     due = now - st.get("rt_attempt", 0) >= (RT_RETRY if st.get("rt_error") else RT_EVERY)
     if not reasons and (due or "--round-trip" in sys.argv):
         st["rt_attempt"] = now
-        err = round_trip(topic)
+        err = round_trip(tok)
         st["rt_error"] = err
         if not err:
             st["rt_ok"] = now
@@ -103,10 +110,13 @@ def main():
 
     if reasons:
         print("paging channel FAILED: " + "; ".join(reasons), flush=True)
-    r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "paging"] + (["fail"] if reasons else []),
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        print("ping cloud-ref-paging failed: %s" % r.stderr.strip()[:200], flush=True)
+    try:
+        r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "paging"] + (["fail"] if reasons else []),
+                           capture_output=True, text=True, timeout=45)
+        if r.returncode != 0:
+            print("ping cloud-ref-paging failed: %s" % r.stderr.strip()[:200], flush=True)
+    except subprocess.TimeoutExpired:
+        print("ping cloud-ref-paging hung (killed after 45 s)", flush=True)
     return 1 if reasons else 0
 
 

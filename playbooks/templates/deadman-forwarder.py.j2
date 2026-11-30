@@ -18,10 +18,13 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         if firing and time.monotonic() - last[0] >= 10:
             last[0] = time.monotonic()
-            r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "site-b-alive"],
-                               capture_output=True, text=True)
-            print("ping site-b-alive %s" % ("ok" if r.returncode == 0 else "FAILED: " + r.stderr.strip()[:200]),
-                  flush=True)
+            try:
+                r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "site-b-alive"],
+                                   capture_output=True, text=True, timeout=45)
+                print("ping site-b-alive %s" % ("ok" if r.returncode == 0 else "FAILED: " + r.stderr.strip()[:200]),
+                      flush=True)
+            except subprocess.TimeoutExpired:
+                print("ping site-b-alive FAILED: hung, killed after 45 s", flush=True)
     def log_message(self, *a):
         pass
 HTTPServer(("127.0.0.1", 9098), H).serve_forever()

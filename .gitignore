@@ -14,3 +14,4 @@ lab/workstation/keys/
 # PKI working files (root cert copy, pushed packages): local only
 lab/workstation/pki/
 lab/workstation/repo/
+lab/workstation/ntfy/

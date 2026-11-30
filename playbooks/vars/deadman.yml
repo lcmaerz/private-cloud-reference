@@ -9,8 +9,12 @@
 deadman_host: hc-ping.com
 deadman_ips: [159.69.66.229, 176.9.71.146, 178.63.26.145, 188.40.122.95]
 
-# Paging channel for Alertmanager's alerts (card alert-paging): ntfy.sh, pinged by obs-core-b's
-# pager sink with the paging fields only. Same rules: edge-gw-b exception with this set, the
-# hypervisor rule (tofu/obs.tf local.ntfy_ips: keep in sync), names pinned in the sink.
-ntfy_host: ntfy.sh
-ntfy_ips: [129.212.146.227, 144.126.249.138, 159.203.148.75]
+# Paging channel for Alertmanager's alerts (card ntfy-selfhost): the self-hosted ntfy box,
+# published to over HTTPS on 8443 with a pinned self-signed certificate and the pager token.
+# Its public address comes from .env (NG-04: never in Git), read here directly so plays run
+# without sourcing .env; edge-gw-b's exception and the hypervisor rule (tofu var
+# ntfy_public_ip, same .env value) allow obs-core-b exactly that address and port.
+ntfy_host: cloud-ref-ntfy
+ntfy_port: 8443
+ntfy_topic: cloud-ref-alerts
+ntfy_ips: "{{ [lookup('ansible.builtin.pipe', \"sed -n 's/^NTFY_PUBLIC_IP=//p' \" ~ playbook_dir ~ \"/../.env\") | trim] }}"

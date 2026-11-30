@@ -182,6 +182,7 @@
         src: paging-probe.py.j2
         dest: /usr/local/sbin/cloud-ref-paging-probe
         mode: "0750"
+        validate: /usr/bin/python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" %s
 
     - name: Paging probe units (every minute)
       ansible.builtin.copy:
@@ -195,7 +196,7 @@
             [Unit]
             Description=cloud-ref: is the paging channel (ntfy) alive? -> dead-man check cloud-ref-paging
             ConditionPathExists=/etc/cloud-ref/deadman/paging.url
-            ConditionPathExists=/etc/cloud-ref/ntfy/topic
+            ConditionPathExists=/etc/cloud-ref/ntfy/token
             [Service]
             Type=oneshot
             ExecStart=/usr/local/sbin/cloud-ref-paging-probe
@@ -229,6 +230,7 @@
         src: deadman-forwarder.py.j2
         dest: /usr/local/sbin/cloud-ref-deadman-forwarder
         mode: "0750"
+        validate: /usr/bin/python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" %s
       notify: Restart deadman forwarder
 
     - name: Dead-man forwarder unit
@@ -302,6 +304,7 @@
         src: pager-sink.py.j2
         dest: /usr/local/sbin/cloud-ref-pager-sink
         mode: "0755"
+        validate: /usr/bin/python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" %s
       notify: Restart pager sink
 
     - name: ntfy topic directory
@@ -312,16 +315,36 @@
         group: root
         mode: "0700"
 
-    - name: ntfy topic (from the workstation Keychain; a secret, see lab/workstation/ntfy-topic.sh)
+    - name: Paging box address known (NTFY_PUBLIC_IP in .env)
+      ansible.builtin.assert:
+        that: ntfy_ips[0] is match('^[0-9]{1,3}(\\.[0-9]{1,3}){3}$')
+        fail_msg: set NTFY_PUBLIC_IP in .env (the self-hosted ntfy box, card ntfy-selfhost)
+        quiet: true
+
+    - name: ntfy pager token (from the workstation Keychain; see lab/workstation/ntfy-box.sh)
       ansible.builtin.copy:
-        dest: /etc/cloud-ref/ntfy/topic
-        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null || true') }}"
+        dest: /etc/cloud-ref/ntfy/token
+        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a pager-token -w 2>/dev/null || true') }}"
         owner: root
         group: root
         mode: "0600"
       no_log: true
-      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a topic >/dev/null 2>&1 && echo yes || echo no') == 'yes'
+      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a pager-token >/dev/null 2>&1 && echo yes || echo no') == 'yes'
       notify: Restart pager sink
+
+    - name: ntfy box certificate (pinned; self-signed on the box)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/ntfy/ca.crt"
+        dest: /etc/cloud-ref/ntfy/ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart pager sink
+
+    - name: ntfy.sh topic of the earlier card gone (alert-paging used ntfy.sh)
+      ansible.builtin.file:
+        path: /etc/cloud-ref/ntfy/topic
+        state: absent
 
     - name: Pager sink unit
       ansible.builtin.copy:
@@ -335,8 +358,9 @@
           ExecStart=/usr/local/sbin/cloud-ref-pager-sink
           SyslogIdentifier=cloud-ref-pager
           DynamicUser=yes
-          # The topic reaches the dynamic user only as a credential (root-only file on disk).
-          LoadCredential=topic:/etc/cloud-ref/ntfy/topic
+          # The token reaches the dynamic user only as a credential (root-only file on disk).
+          LoadCredential=token:/etc/cloud-ref/ntfy/token
+          LoadCredential=ca:/etc/cloud-ref/ntfy/ca.crt
           # Delivery state for the paging probe (paging-health).
           StateDirectory=cloud-ref-pager-sink
           Restart=always
@@ -427,6 +451,9 @@
         curl -fs http://127.0.0.1:3000/api/health | grep -q '"database": *"ok"'
         for i in $(seq 1 30); do curl -fs http://127.0.0.1:9093/-/ready >/dev/null && break; sleep 2; done
         curl -fs http://127.0.0.1:9093/-/ready >/dev/null
+        # The pager sink must answer (a crash-looping sink has no listener at all, F-57).
+        for i in $(seq 1 15); do curl -fs -o /dev/null -X POST -d '{"alerts":[]}' http://127.0.0.1:9099/ && break; sleep 2; done
+        curl -fs -o /dev/null -X POST -d '{"alerts":[]}' http://127.0.0.1:9099/
         {% for o in obs_pipelines %}
         curl -fs -H 'X-Scope-OrgID: {{ o.orgid }}' http://127.0.0.1:3100/prometheus/api/v1/rules | grep -q '"name":"{{ 'pii-scrubbing' if o.kind == 'app' else 'detection-canary' }}"'
         {% endfor %}
@@ -624,7 +651,11 @@
   hosts: role_app
   become: true
   gather_facts: false
+  vars_files:
+    - vars/metrics.yml
   vars:
+    # Sources the agent tails; their readability is exported (LogSourceUnreadable, F-56).
+    log_sources: [/var/log/audit/audit.log, /var/log/cloud-ref/yara.log]
     alloy_gw_ip: "{{ hostvars[groups['role_alloy_gw'][0]].cloud_ref.address }}"
     sec_port: "{{ {'a': 43181, 'b': 43182}[cloud_ref.tenant] }}"
     app_port: "{{ {'a': 43171, 'b': 43172}[cloud_ref.tenant] }}"
@@ -862,6 +893,9 @@
       when: limits.changed
       ansible.builtin.systemd_service:
         daemon_reload: true
+
+    - name: Unit state and log-source readability for the textfile collector
+      ansible.builtin.include_tasks: tasks/textfile-metrics.yml
 
     - name: Agent running
       ansible.builtin.systemd_service:

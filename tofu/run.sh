@@ -112,12 +112,14 @@ TF_VAR_site_b_public_ip=$(printf '%s' "${SITE_B_WG_ENDPOINT:-}" | cut -d: -f1)
 TF_VAR_operator_lan_ip=${OPERATOR_LAN_IP:-}
 TF_VAR_site_a_wg0_port=${SITE_A_WG0_PORT:-51820}
 TF_VAR_site_b_wg0_port=${SITE_B_WG0_PORT:-51820}
+TF_VAR_ntfy_public_ip=${NTFY_PUBLIC_IP:-}
 export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_tenant_b_token TF_VAR_site_a_platform_token \
   TF_VAR_site_a_node TF_VAR_site_a_vm_storage TF_VAR_site_a_edge_wan_address \
   TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip \
   TF_VAR_site_b_tenant_token TF_VAR_site_b_platform_token TF_VAR_site_b_node \
   TF_VAR_site_b_vm_storage TF_VAR_site_b_edge_wan_address TF_VAR_site_b_edge_wan_gateway \
-  TF_VAR_site_b_public_ip TF_VAR_operator_lan_ip TF_VAR_site_a_wg0_port TF_VAR_site_b_wg0_port
+  TF_VAR_site_b_public_ip TF_VAR_operator_lan_ip TF_VAR_site_a_wg0_port TF_VAR_site_b_wg0_port \
+  TF_VAR_ntfy_public_ip
 
 if [ "${1:-}" = "up" ]; then
   shift

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Managed by obs.yml (card metrics-coverage). Every 15 s: this host's kit units (active,
-# failed){% if cloud_ref.role == 'edge_gw' %} and msp-edge's named counters and forward-gate state{% endif %} as Prometheus text
+# failed){% if cloud_ref.role == 'edge_gw' %} and msp-edge's named counters and forward-gate state{% endif %}{% if log_sources is defined %} and whether the agent can read its log sources{% endif %} as Prometheus text
 # for the Alloy agent's textfile collector (atomic rename). Replaces node_exporter's systemd
 # collector, which pushed the agents to their 192 MiB limit and lost scrapes (F-53).
 set -u
@@ -16,6 +16,15 @@ t=$(mktemp "$d/.metrics.XXXXXX")
     echo "cloud_ref_unit_active{unit=\"$u\"} $([ "$s" = active ] && echo 1 || echo 0)"
     echo "cloud_ref_unit_failed{unit=\"$u\"} $([ "$s" = failed ] && echo 1 || echo 0)"
   done
+{% if log_sources is defined %}
+  # Can the agent read its log sources? (F-56: a rotated root-only audit log went unnoticed.)
+  echo '# HELP cloud_ref_log_source_readable 1 if the alloy user can read the source.'
+  echo '# TYPE cloud_ref_log_source_readable gauge'
+{%   for f in log_sources %}
+  echo "cloud_ref_log_source_readable{source=\"{{ f }}\"} $(runuser -u alloy -- head -c 1 '{{ f }}' >/dev/null 2>&1 && echo 1 || echo 0)"
+{%   endfor %}
+  echo "cloud_ref_log_source_readable{source=\"journal\"} $(runuser -u alloy -- journalctl -q -n 1 -o cat >/dev/null 2>&1 && echo 1 || echo 0)"
+{% endif %}
 {% if cloud_ref.role == 'edge_gw' %}
   echo '# HELP cloud_ref_nft_counter_packets_total Named msp-edge counter, packets.'
   echo '# TYPE cloud_ref_nft_counter_packets_total counter'

@@ -9,8 +9,8 @@ edge_vlans:
 # (obs-metrics), to the monitor's pinned addresses only (vars/deadman.yml).
 edge_wan_egress:
   - { name: deadman_b, vlan: 201, src: 10.90.201.10, dst: "{{ deadman_ips }}", proto: tcp, port: 443 }
-  # obs-core-b's pager sink to ntfy.sh (alert-paging), pinned addresses only.
-  - { name: ntfy_b, vlan: 201, src: 10.90.201.10, dst: "{{ ntfy_ips }}", proto: tcp, port: 443 }
+  # obs-core-b's pager sink to the self-hosted ntfy box (ntfy-selfhost), its address only.
+  - { name: ntfy_b, vlan: 201, src: 10.90.201.10, dst: "{{ ntfy_ips }}", proto: tcp, port: 8443 }
 
 # obs-core-b scrapes pve-site-b, pbs-b and audit-sink-b over the host's wg0 peer link
 # (hostplane-metrics; the host forwards to vmbr91 through msp_oob).

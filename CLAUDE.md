@@ -321,10 +321,13 @@ have no order and start after the kit, about 45 s later than before (operator OK
   `site-a-to-b` (`/fail` when delivery > 45 s old), `site-b-alive` (Watchdog → Alertmanager →
   loopback forwarder). Ping URLs in Keychain `cloud-ref-deadman` (`lab/workstation/deadman-keys.sh`),
   on hosts root 0600, egress pinned to hc-ping.com's IPs (`playbooks/vars/deadman.yml` =
-  `tofu/obs.tf` `deadman_ips`). Alert paging (2026-11-30, card alert-paging): the pager sink also sends paging fields to a
-  secret ntfy.sh topic (Keychain `cloud-ref-ntfy / topic`, `lab/workstation/ntfy-topic.sh
-  --copy` to subscribe), root 0600 on obs-core-b, systemd credential for the sink; egress pinned
-  to ntfy.sh's IPs (`ntfy_ips` in `playbooks/vars/deadman.yml` = `tofu/obs.tf`); 503 → AM retries.
+  `tofu/obs.tf` `deadman_ips`). Alert paging (2026-11-30, cards alert-paging, ntfy-selfhost): the
+  pager sink sends paging fields to the **self-hosted ntfy** on the operator's third box
+  (`NTFY_SSH`, `NTFY_PUBLIC_IP` in `.env`; `lab/workstation/ntfy-box.sh` sets it up, `--phone`
+  copies the phone password): Debian's ntfy, phone reads over the tailnet (`http://<box>:2586`,
+  user `phone`), obs-core-b publishes over HTTPS :8443 (pinned self-signed cert, `pager` token,
+  Keychain `cloud-ref-ntfy`), box ufw admits 8443 from Site B only. 503 → AM retries. ntfy.sh is
+  gone (F-58: its daily quota ran out). Drills read the topic via `lab/verify/ntfy-poll.sh`.
   Paging health (card paging-health): `cloud-ref-paging-probe` on obs-core-b (every minute: ntfy
   health over the pinned IPs, hourly priority-1 round trip, the sink's last delivery) pings the
   4th Healthchecks check `cloud-ref-paging`, which pages by email only (ntfy can't report itself).
@@ -341,6 +344,9 @@ have no order and start after the kit, about 45 s later than before (operator OK
   `msp_oob` rule wg-metrics -> vmbr91 :9100 from obs-core-b. Collectors pull (gateway counter
   `host_metrics`); `AuditUploadStale` alert. Order: stage, `bootstrap-edge.yml` (with `.env`),
   `edge-gw.yml`, firewall stage + confirm (host.fw 9100 rule), `obs.yml`.
+- Log-source alerts (2026-11-30, after F-56): tenant agents export source readability (textfile,
+  `cloud_ref_log_source_readable`) and Alloy's per-file read position; `LogSourceUnreadable`,
+  `LogSourceLagging` page with the tenant. Pager sink threaded, curl killed after 30 s (F-57).
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -535,6 +541,8 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/paging-health-check.sh` | 19 checks: probe URL custody and timer, forced round trip readable on the topic, four checks up; ntfy path cut on edge-gw-b: `cloud-ref-paging` down < 150 s while the dead-man checks stay up, real delivery fails and is retried late, probe names the reason; heal: check up again, sink state recovered. |
 | `lab/verify/coverage-check.sh` | Every kit host delivers (labels, no sample loss over 5 min), no tenant labels on platform series, edge counters = nft's named counters, gate/table metrics, agents loopback-only with limits, grafana repo Alloy-only beside the base repos, flows counted, receivers need a certificate and are closed to tenant VLANs; `--drill`: ca-b's agent stops → `PlatformMetricsMissing` pages via ntfy, resolves. |
 | `lab/verify/hostplane-metrics-check.sh` | 34 checks: four hosts up with PVE/PBS/audit metrics, wg-metrics peer and AllowedIPs, exporters on their own address only, firewall rules, negative paths (tenant, ca-a, ca-b, host -> receivers), counters; `--drill`: pbs-b exporter stops → page with `#pbs-b`, resolves. |
+| `lab/verify/log-source-check.sh` | Readability + read position per tenant source, rules loaded; drill: tenant B's audit log root-only → `LogSourceUnreadable` pages (critical, tenant b), restored, resolves. |
+| `lab/workstation/ntfy-box.sh`, `lab/verify/ntfy-poll.sh` | Self-hosted ntfy on the operator's third box (Debian package, tailnet :2586 for the phone, HTTPS :8443 pinned cert + `pager` token for obs-core-b, ufw 8443 from Site B only, deny-all); drills read the topic over the tailnet as `phone`. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -721,6 +729,16 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - RFC F-56: tenant-b's running auditd had lost `log_group = alloy`: each rotation made a root-only
   audit.log (Alloy: permission denied) until the next `obs.yml`; ~15 min of tenant B audit events
   missed the pipeline. `obs.yml` now HUPs auditd when the active log lacks the group.
+- The pager sink is a systemd dynamic user: the pinned ntfy certificate must reach it as a
+  credential like the token (`/etc/cloud-ref/ntfy` is root 0700; curl exit 77 otherwise). The
+  playbook's sink post-check (empty notification) can't see that; the probe did (cloud-ref-paging red).
+- RFC F-58: ntfy.sh's per-address daily quota ran out (drills + probe + alerts from Site B's one
+  address): 429, no pages; replaced by the self-hosted ntfy. The box runs Docker and the
+  operator's Komodo agent (`periphery`): ntfy runs natively, Debian's package user is `_ntfy`.
+- RFC F-57: a curl to ntfy.sh hung in CLOSE-WAIT past `-m 10` and blocked the single-threaded pager
+  sink (no page for minutes, probe blind); sink now threaded with a 30-s kill. `obs.yml` validates
+  the Python templates and requires the sink to answer. `pkill -f <pattern>` over Ansible also
+  matches its own shell: use the PID.
 - With `pipefail`, `curl | grep -q` fails on SIGPIPE: read the page into a variable first.
   Debian host-plane VMs use `systemd-timesyncd`, not chrony.
 
