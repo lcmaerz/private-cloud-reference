@@ -16,3 +16,5 @@ edge_wan_egress:
 edge_intersite_flows:
   - { name: alloy_to_obs, dir: in, vlan: 201, src: 10.90.101.10, dst: 10.90.201.10, proto: tcp, port: 443 }
   - { name: obs_to_repo, dir: out, vlan: 201, src: 10.90.201.10, dst: 10.90.101.11, proto: tcp, port: 80 }
+  # ca-b fetches Alloy from the mirror's grafana repo (metrics-coverage).
+  - { name: cab_to_repo, dir: out, vlan: 201, src: 10.90.201.12, dst: 10.90.101.11, proto: tcp, port: 80 }

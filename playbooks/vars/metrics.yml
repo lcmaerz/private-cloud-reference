@@ -1,0 +1,11 @@
+# Units whose state the platform hosts export (card metrics-coverage; cloud_ref_unit_active /
+# cloud_ref_unit_failed, alert PlatformUnitDown). A timer counts as active while it waits.
+metrics_units_common: [chronyd.service, alloy.service, cloud-ref-cert-renew.timer]
+metrics_units_role:
+  edge_gw: [nftables.service, cloud-ref-forward-gate.service, cloud-ref-flush-watchdog.timer, unbound.service, wg-quick@wg0.service]
+  ca: [step-ca.service]
+  repo_sync: [cloud-ref-repo-sync.timer]
+  repo_serve: [nginx.service]
+  obs_core: [loki.service, nginx.service, prometheus.service, prometheus-alertmanager.service, grafana-server.service,
+             cloud-ref-pager-sink.service, cloud-ref-deadman-forwarder.service, cloud-ref-paging-probe.timer]
+metrics_units: "{{ metrics_units_common + metrics_units_role[cloud_ref.role] }}"

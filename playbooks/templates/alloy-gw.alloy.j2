@@ -151,6 +151,47 @@ loki.write "{{ p.id }}" {
 }
 {% endfor %}
 
+// --- platform metrics: Site A's platform hosts (card metrics-coverage) ---------------------
+// Port {{ platform_port }}, reachable from the platform VLAN only (hypervisor firewall; edge-gw-a forwards
+// no tenant VLAN to it). Any client certificate of the cloud-ref root is accepted: the VLAN is
+// the boundary. Platform series never carry tenant labels; site comes from the collector.
+otelcol.receiver.otlp "platform" {
+  grpc {
+    endpoint = "{{ cloud_ref.address }}:{{ platform_port }}"
+    tls {
+      cert_file       = "/etc/cloud-ref/tls/alloy.crt"
+      key_file        = "/etc/cloud-ref/tls/alloy.key"
+      client_ca_file  = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      reload_interval = "1h"
+    }
+  }
+  output {
+    metrics = [otelcol.exporter.prometheus.platform.input]
+  }
+}
+
+otelcol.exporter.prometheus "platform" {
+  forward_to = [prometheus.relabel.platform_push.receiver]
+}
+
+prometheus.relabel "platform_push" {
+  rule {
+    action = "labeldrop"
+    regex  = "tenant_id|data_class"
+  }
+  rule {
+    action       = "replace"
+    target_label = "site"
+    replacement  = "{{ cloud_ref.site }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "source"
+    replacement  = "platform"
+  }
+  forward_to = [prometheus.remote_write.obs.receiver]
+}
+
 // --- metrics: the gateway itself and remote write (card obs-metrics) -----------------------
 prometheus.exporter.unix "self" {
   set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname"]

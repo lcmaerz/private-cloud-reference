@@ -10,6 +10,9 @@ locals {
   # 4318x: security pipeline (auditd, yara); 4317x: application logs.
   sec_ports = { a = { port = 43181, net = "10.90.110.0/24" }, b = { port = 43182, net = "10.90.120.0/24" } }
   app_ports = { a = { port = 43171, net = "10.90.110.0/24" }, b = { port = 43172, net = "10.90.120.0/24" } }
+  # Platform metrics (metrics-coverage): each site's platform hosts push to their own site's
+  # collector, alloy-gw-a (Site A) and obs-core-b (Site B), from their platform VLAN only.
+  platform_metrics = { a = { port = 43190, net = "10.90.101.0/24" }, b = { port = 43290, net = "10.90.201.0/24" } }
   # Dead-man monitor (obs-metrics): hc-ping.com's addresses, the only internet destination of
   # alloy-gw-a and obs-core-b. Keep in sync with playbooks/vars/deadman.yml.
   deadman_ips = "159.69.66.229,176.9.71.146,178.63.26.145,188.40.122.95"
@@ -94,6 +97,7 @@ module "alloy_gw_a_firewall" {
   rules = concat(
     [for t, p in local.sec_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "security receiver tenant ${t}: its VLAN only" }],
     [for t, p in local.app_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "app-log receiver tenant ${t}: its VLAN only" }],
+    [{ type = "in", proto = "tcp", dport = tostring(local.platform_metrics.a.port), source = local.platform_metrics.a.net, comment = "platform metrics receiver: Site A platform VLAN only" }],
     [
       { type = "in", proto = "tcp", dport = "22", source = local.alloy_gw_a.gw, comment = "SSH via edge-gw-a (Ansible jump)" },
       { type = "out", proto = "tcp", dport = "443", dest = local.obs_core_b.ip, comment = "push to obs-core-b (over wg0)" },
@@ -189,6 +193,7 @@ module "obs_core_b_firewall" {
   addresses = [local.obs_core_b.ip]
   rules = [
     { type = "in", proto = "tcp", dport = "443", source = local.alloy_gw_a.ip, comment = "pushes from alloy-gw-a (over wg0)" },
+    { type = "in", proto = "tcp", dport = tostring(local.platform_metrics.b.port), source = local.platform_metrics.b.net, comment = "platform metrics receiver: Site B platform VLAN only" },
     { type = "in", proto = "tcp", dport = "22", source = local.obs_core_b.gw, comment = "SSH via edge-gw-b (Ansible jump)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.201.12", comment = "step-ca ca-b" },
     { type = "out", proto = "tcp", dport = "443", dest = local.deadman_ips, comment = "dead-man pings (hc-ping.com)" },

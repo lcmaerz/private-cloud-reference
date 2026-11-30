@@ -34,3 +34,7 @@ edge_dns_recursive:
 edge_intersite_flows:
   - { name: alloy_to_obs, dir: out, vlan: 101, src: 10.90.101.10, dst: 10.90.201.10, proto: tcp, port: 443 }
   - { name: obs_to_repo, dir: in, vlan: 101, src: 10.90.201.10, dst: 10.90.101.11, proto: tcp, port: 80 }
+  # Site B platform hosts fetch Alloy from the mirror's grafana repo (metrics-coverage):
+  # ca-b from VLAN 201, edge-gw-b itself from its wg0 address.
+  - { name: cab_to_repo, dir: in, vlan: 101, src: 10.90.201.12, dst: 10.90.101.11, proto: tcp, port: 80 }
+  - { name: edgeb_to_repo, dir: in, vlan: 101, src: 10.90.254.2, dst: 10.90.101.11, proto: tcp, port: 80 }

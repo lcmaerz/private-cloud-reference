@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 FIELDS = ("alertname", "severity", "site", "tenant")
 PRIORITY = {"critical": "5", "warning": "4"}
-SAFE = re.compile(r"[^A-Za-z0-9_.:/ -]")
+SAFE = re.compile(r"[^A-Za-z0-9_.:/# -]")  # '#': runbook anchors name the host (metrics-coverage)
 NTFY_HOST = "{{ ntfy_host }}"
 NTFY_IPS = "{{ ntfy_ips | join(',') }}"
 sent = {}  # (fingerprint, status, startsAt) -> time delivered to ntfy

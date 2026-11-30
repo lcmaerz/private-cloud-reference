@@ -491,6 +491,7 @@
     deadman_max_age: 45
     scrub_patterns: "{{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns }}"
     ports: { sec: { a: 43181, b: 43182 }, app: { a: 43171, b: 43172 } }
+    platform_port: 43190   # Site A platform metrics (metrics-coverage)
     # C3/C4 application logs keep only these fields (section 6).
     app_allowlist: [timestamp, level, service, event_code, request_id]
     gw_pipelines: >-
@@ -883,3 +884,152 @@
       ansible.builtin.systemd_service:
         name: alloy
         state: restarted
+
+- name: Site B collector (obs-core-b's own Alloy)
+  # Card metrics-coverage: Site B's platform hosts push to obs-core-b (port 43290 on its VLAN 201
+  # address, mTLS, platform VLAN only); obs-core-b adds its own metrics; all written to
+  # Prometheus on loopback. No WAN in the path.
+  hosts: role_obs_core
+  become: true
+  gather_facts: false
+  vars_files:
+    - vars/metrics.yml
+  vars:
+    platform_port: 43290
+  tasks:
+    - name: Alloy (from the mirror)
+      ansible.builtin.dnf:
+        name: alloy
+        state: present
+
+    - name: Collector config
+      ansible.builtin.template:
+        src: alloy-obs.alloy.j2
+        dest: /etc/alloy/config.alloy
+        owner: root
+        group: alloy
+        mode: "0640"
+      notify: Restart alloy
+
+    - name: Alloy's own UI on loopback only
+      ansible.builtin.lineinfile:
+        path: /etc/sysconfig/alloy
+        regexp: '^CUSTOM_ARGS='
+        line: 'CUSTOM_ARGS="--server.http.listen-addr=127.0.0.1:12345 --disable-reporting"'
+      notify: Restart alloy
+
+    - name: Unit state for the textfile collector
+      ansible.builtin.include_tasks: tasks/textfile-metrics.yml
+
+    - name: Alloy running
+      ansible.builtin.systemd_service:
+        name: alloy
+        enabled: true
+        state: started
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (receiver on the VLAN address, UI on loopback, nothing else)
+      ansible.builtin.shell: |
+        set -eu
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:12345/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:12345/-/ready >/dev/null
+        [ "$(ss -Hltnp | grep '"alloy"' | awk '{print $4}' | sort -u | tr '\n' ' ')" = "{{ cloud_ref.address }}:{{ platform_port }} 127.0.0.1:12345 " ]
+      changed_when: false
+
+  handlers:
+    - name: Restart alloy
+      ansible.builtin.systemd_service:
+        name: alloy
+        state: restarted
+
+- name: Platform agents (edge gateways, CAs, mirror hosts)
+  # Card metrics-coverage: node metrics (plus, on edge gateways, the msp-edge counters and the
+  # forward-gate state) pushed to the site's collector with the host's alloy certificate.
+  # Alloy comes from the mirror (repo.yml gives the hosts outside the mirror its grafana repo
+  # only). No listener; limits as for tenant agents.
+  hosts: role_edge_gw:role_ca:role_repo_sync:role_repo_serve
+  become: true
+  gather_facts: false
+  vars_files:
+    - vars/metrics.yml
+  vars:
+    collector_host: "{{ 'alloy-gw-a' if cloud_ref.site == 'a' else 'obs-core-b' }}"
+    collector_ip: "{{ hostvars[collector_host].cloud_ref.address }}"
+    platform_port: "{{ 43190 if cloud_ref.site == 'a' else 43290 }}"
+  tasks:
+    - name: Alloy (from the mirror's grafana repository only; ca-b has no egress for its base repos)
+      ansible.builtin.dnf:
+        name: alloy
+        state: present
+        disablerepo: "*"
+        enablerepo: cloud-ref-grafana
+
+    - name: Agent config
+      ansible.builtin.template:
+        src: alloy-platform.alloy.j2
+        dest: /etc/alloy/config.alloy
+        owner: root
+        group: alloy
+        mode: "0640"
+      notify: Restart alloy
+
+    - name: Agent UI on loopback only
+      ansible.builtin.lineinfile:
+        path: /etc/sysconfig/alloy
+        regexp: '^CUSTOM_ARGS='
+        line: 'CUSTOM_ARGS="--server.http.listen-addr=127.0.0.1:12345 --disable-reporting"'
+      notify: Restart alloy
+
+    - name: Drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/alloy.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Agent resource limits (section 6)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alloy.service.d/cloud-ref-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          [Service]
+          MemoryMax=192M
+          CPUQuota=15%
+      register: limits
+      notify: Restart alloy
+
+    - name: systemd reload for the drop-in
+      when: limits.changed
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Unit state and edge counters for the textfile collector
+      ansible.builtin.include_tasks: tasks/textfile-metrics.yml
+
+    - name: Agent running
+      ansible.builtin.systemd_service:
+        name: alloy
+        enabled: true
+        state: started
+
+    - name: Flush handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Actual state (agent ready, loopback only, limits in force)
+      ansible.builtin.shell: |
+        set -eu
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:12345/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:12345/-/ready >/dev/null
+        [ "$(ss -Hltnp | grep '"alloy"' | awk '{print $4}' | sort -u | tr '\n' ' ')" = "127.0.0.1:12345 " ]
+        [ "$(systemctl show alloy -p MemoryMax --value)" = 201326592 ]
+        [ "$(systemctl show alloy -p CPUQuotaPerSecUSec --value)" = 150ms ]
+      changed_when: false
+
+  handlers:
+    - name: Restart alloy
+      ansible.builtin.systemd_service:
+        name: alloy
+        state: restarted
+

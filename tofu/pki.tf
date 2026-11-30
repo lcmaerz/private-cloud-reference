@@ -93,6 +93,7 @@ module "ca_a_firewall" {
     { type = "out", proto = "tcp", dport = "53", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "DNS on edge-gw-a" },
     { type = "out", proto = "udp", dport = "123", dest = "10.90.${local.ca_vms.a.vlan}.1", comment = "NTP on edge-gw-a" },
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a" },
+    { type = "out", proto = "tcp", dport = tostring(local.platform_metrics.a.port), dest = local.alloy_gw_a.ip, comment = "platform metrics to alloy-gw-a" },
   ]
 }
 
@@ -175,5 +176,7 @@ module "ca_b_firewall" {
     { type = "out", proto = "udp", dport = "53", dest = "10.90.${local.ca_vms.b.vlan}.1", comment = "DNS on edge-gw-b" },
     { type = "out", proto = "tcp", dport = "53", dest = "10.90.${local.ca_vms.b.vlan}.1", comment = "DNS on edge-gw-b" },
     { type = "out", proto = "udp", dport = "123", dest = "10.90.${local.ca_vms.b.vlan}.1", comment = "NTP on edge-gw-b" },
+    { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "the mirror's grafana repo only (over wg0)" },
+    { type = "out", proto = "tcp", dport = tostring(local.platform_metrics.b.port), dest = local.obs_core_b.ip, comment = "platform metrics to obs-core-b" },
   ]
 }

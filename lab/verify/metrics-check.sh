@@ -38,7 +38,7 @@ pq() { # PromQL instant query on obs-core-b -> one line per series: labels value
 }
 
 echo "==> obs-core-b: listeners and the write path"
-record "obs.only_nginx_on_network" "10.90.201.10:443" "$(on obs-core-b "ss -Hltn | awk '{print \$4}' | grep -v -E '^(127\\.0\\.0\\.1|\\[::1\\]):' | grep -v -E '^(0\\.0\\.0\\.0|\\*|\\[::\\]):22\$' | sort -u | tr '\n' ' ' | sed 's/ \$//'")"
+record "obs.only_nginx_and_platform_receiver_on_network" "10.90.201.10:43290 10.90.201.10:443" "$(on obs-core-b "ss -Hltn | awk '{print \$4}' | grep -v -E '^(127\\.0\\.0\\.1|\\[::1\\]):' | grep -v -E '^(0\\.0\\.0\\.0|\\*|\\[::\\]):22\$' | sort -u | tr '\n' ' ' | sed 's/ \$//'")"
 for p in 9090 3000 9093 9098 9099; do
   record "obs.port_${p}_loopback_only" "127.0.0.1:$p" "$(on obs-core-b "ss -Hltn 'sport = :$p' | awk '{print \$4}' | sort -u | tr '\n' ' ' | sed 's/ \$//'")"
 done

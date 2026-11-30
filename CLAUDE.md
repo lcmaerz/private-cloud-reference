@@ -328,6 +328,12 @@ have no order and start after the kit, about 45 s later than before (operator OK
   Paging health (card paging-health): `cloud-ref-paging-probe` on obs-core-b (every minute: ntfy
   health over the pinned IPs, hourly priority-1 round trip, the sink's last delivery) pings the
   4th Healthchecks check `cloud-ref-paging`, which pages by email only (ntfy can't report itself).
+- Platform coverage (2026-11-30, card metrics-coverage): Alloy agents on edge gateways, CAs and
+  mirror hosts (no listener, 192M/15%) push node metrics + a textfile (unit state; edges: msp-edge
+  counters, `ip_forward`) with their `alloy` cert to the own site's collector: alloy-gw-a :43190 /
+  obs-core-b's new Alloy :43290 (→ Prometheus loopback). Alerts `PlatformMetricsMissing`,
+  `PlatformUnitDown` (host/unit in the runbook anchor). Hosts outside the mirror: grafana repo,
+  `includepkgs=alloy`; flows `cab_to_repo`, `edgeb_to_repo`. Host plane not covered (vmbr91 sealed).
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -520,6 +526,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/metrics-check.sh` | Listeners loopback-only, remote write only with the metrics cert (no reads, other certs 403), series and gateway labels, delivery fresh, pinned egress (monitor yes, anything else no), ping URL files, heartbeats, monitor all up, Grafana login/anonymous/sign-up/data sources/dashboard via the tunnel. |
 | `lab/verify/alert-paging-check.sh` | 22 checks: topic custody (root 0600, = Keychain, not in unit/argv/journal), dynamic-user sink, pin, synthetic alert pages FIRING with paging fields only (leak markers stay out), resolved at low priority, real canary on tenant B pages both canaries, no delivery failures, edge counter. |
 | `lab/verify/paging-health-check.sh` | 19 checks: probe URL custody and timer, forced round trip readable on the topic, four checks up; ntfy path cut on edge-gw-b: `cloud-ref-paging` down < 150 s while the dead-man checks stay up, real delivery fails and is retried late, probe names the reason; heal: check up again, sink state recovered. |
+| `lab/verify/coverage-check.sh` | Every kit host delivers (labels, no sample loss over 5 min), no tenant labels on platform series, edge counters = nft's named counters, gate/table metrics, agents loopback-only with limits, grafana repo Alloy-only beside the base repos, flows counted, receivers need a certificate and are closed to tenant VLANs; `--drill`: ca-b's agent stops → `PlatformMetricsMissing` pages via ntfy, resolves. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -686,6 +693,16 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - Alloy's `samples_in_total` stays 0: the WAL counter is
   `prometheus_remote_write_wal_samples_appended_total`. Lab rate ~33 samples/s, ~26 B/sample on the wire.
 - Never edit a running drill script: bash reads it as it goes (an empty evidence file once).
+
+**Lab findings (metrics-coverage, 2026-11-30):**
+- RFC F-53: Alloy's systemd collector pushed agents to their 192 MiB cap; the ~200 MB binary's
+  page cache counts against it and got evicted, scrapes failed silently ("context canceled"),
+  up to 90 % loss. Units now come from a textfile script. F-54: `/etc/cloud-ref` was 0700 on
+  CAs/gateways; `pki.yml` sets 0711.
+- repo-serve-a had no path to ca-a:443 (never had a certificate); added. ca-b can't load its
+  upstream base repos (no egress): Alloy installs with `--disablerepo='*' --enablerepo=cloud-ref-grafana`.
+- `bootstrap-edge.yml` needs `.env` in the environment (`set -a; . ./.env`); it now leaves wg0-plane
+  far ends (edgeb_to_repo) out of AllowedIPs (already the peer's own address).
 
 **Lab findings (sec-receivers, 2026-11-29):**
 - RFC F-44: `wg syncconf` / `systemctl reload wg-quick@wg0` with our key-less `wg0.conf` removed the

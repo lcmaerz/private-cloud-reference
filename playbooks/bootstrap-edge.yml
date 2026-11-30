@@ -18,11 +18,13 @@
   vars_files:
     - "vars/site-{{ cloud_ref.site }}.yml"
   vars:
-    # Far ends of this site's inter-site flows: they sit behind the other gateway.
+    # Far ends of this site's inter-site flows: they sit behind the other gateway. A far end in
+    # the wg0 plane itself (the other gateway, e.g. edgeb_to_repo) is already the peer's own
+    # address and on the connected /24: left out (no duplicate AllowedIPs, no extra route).
     intersite_remote: >-
       {{ (edge_intersite_flows | default([]) | selectattr('dir', 'eq', 'out') | map(attribute='dst') | list
           + edge_intersite_flows | default([]) | selectattr('dir', 'eq', 'in') | map(attribute='src') | list)
-         | unique | map('regex_replace', '$', '/32') | list }}
+         | unique | reject('match', '^10\\.90\\.254\\.') | map('regex_replace', '$', '/32') | list }}
     wg0_address: "10.90.254.{{ (cloud_ref.site == 'a') | ternary(1, 2) }}"
     # Per site from the contract (SITE_*_WG0_PORT in .env); 51820 is only the ASM-02 default.
     wg0_port: "{{ cloud_ref.wg0_port | default(51820) }}"

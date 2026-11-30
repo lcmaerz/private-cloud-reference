@@ -1,0 +1,52 @@
+// Managed by obs.yml (card metrics-coverage). Platform agent on {{ inventory_hostname }}: node metrics
+// and, from a textfile written by cloud-ref-textfile-metrics, the kit units' state (and on edge
+// gateways the msp-edge counters and forward-gate state), pushed over OTLP/mTLS to this site's collector
+// ({{ collector_host }}:{{ platform_port }}). No listener: Alloy's UI is on loopback.
+prometheus.exporter.unix "node" {
+  // No systemd collector: it pushed the agent to its memory limit (F-53); units come from the textfile.
+  set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname", "textfile"]
+  textfile {
+    directory = "/var/lib/cloud-ref/textfile"
+  }
+}
+
+prometheus.exporter.self "alloy" {}
+
+prometheus.scrape "node" {
+  targets         = array.concat(prometheus.exporter.unix.node.targets, prometheus.exporter.self.alloy.targets)
+  scrape_interval = "30s"
+  forward_to      = [prometheus.relabel.node.receiver]
+}
+
+prometheus.relabel "node" {
+  rule {
+    action       = "replace"
+    target_label = "role"
+    replacement  = "{{ cloud_ref.role }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "instance"
+    replacement  = "{{ inventory_hostname }}"
+  }
+  forward_to = [otelcol.receiver.prometheus.node.receiver]
+}
+
+otelcol.receiver.prometheus "node" {
+  output {
+    metrics = [otelcol.exporter.otlp.collector.input]
+  }
+}
+
+otelcol.exporter.otlp "collector" {
+  client {
+    endpoint = "{{ collector_ip }}:{{ platform_port }}"
+    tls {
+      ca_file         = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      cert_file       = "/etc/cloud-ref/tls/alloy.crt"
+      key_file        = "/etc/cloud-ref/tls/alloy.key"
+      server_name     = "{{ collector_host }}.msp.internal"
+      reload_interval = "1h"
+    }
+  }
+}

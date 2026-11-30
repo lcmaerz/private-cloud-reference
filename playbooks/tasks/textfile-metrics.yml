@@ -1,0 +1,65 @@
+# Card metrics-coverage: unit state (and, on edge gateways, msp-edge counters) as a textfile
+# for the Alloy agent, every 15 s. Vars: metrics_units (from vars/metrics.yml).
+- name: Textfile directory
+  ansible.builtin.file:
+    path: /var/lib/cloud-ref/textfile
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Earlier counter export (edge gateways) removed
+  ansible.builtin.shell: |
+    set -eu
+    c=0
+    if [ -e /etc/systemd/system/cloud-ref-nft-metrics.timer ]; then
+      systemctl disable --now cloud-ref-nft-metrics.timer >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/cloud-ref-nft-metrics.timer /etc/systemd/system/cloud-ref-nft-metrics.service \
+            /usr/local/sbin/cloud-ref-nft-metrics /var/lib/cloud-ref/textfile/nft.prom
+      systemctl daemon-reload; c=1
+    fi
+    echo $c
+  register: oldnft
+  changed_when: oldnft.stdout | trim == '1'
+
+- name: Unit state (and edge counter) export script
+  ansible.builtin.template:
+    src: textfile-metrics.sh.j2
+    dest: /usr/local/sbin/cloud-ref-textfile-metrics
+    mode: "0750"
+
+- name: Export units (every 15 s)
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: cloud-ref-textfile-metrics.service
+      content: |
+        # Managed by obs.yml (card metrics-coverage)
+        [Unit]
+        Description=cloud-ref: unit state (and edge counters) for the Alloy agent
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/cloud-ref-textfile-metrics
+    - name: cloud-ref-textfile-metrics.timer
+      content: |
+        # Managed by obs.yml (card metrics-coverage)
+        [Unit]
+        Description=cloud-ref: unit state export every 15 s
+        [Timer]
+        OnBootSec=30
+        OnUnitActiveSec=15
+        AccuracySec=1
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: nftunits
+
+- name: Export timer running
+  ansible.builtin.systemd_service:
+    name: cloud-ref-textfile-metrics.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ nftunits.changed }}"

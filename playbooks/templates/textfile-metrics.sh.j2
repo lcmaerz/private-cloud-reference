@@ -1,0 +1,44 @@
+#!/bin/bash
+# Managed by obs.yml (card metrics-coverage). Every 15 s: this host's kit units (active,
+# failed){% if cloud_ref.role == 'edge_gw' %} and msp-edge's named counters and forward-gate state{% endif %} as Prometheus text
+# for the Alloy agent's textfile collector (atomic rename). Replaces node_exporter's systemd
+# collector, which pushed the agents to their 192 MiB limit and lost scrapes (F-53).
+set -u
+d=/var/lib/cloud-ref/textfile
+t=$(mktemp "$d/.metrics.XXXXXX")
+{
+  echo '# HELP cloud_ref_unit_active 1 if the unit is active (a timer: waiting).'
+  echo '# TYPE cloud_ref_unit_active gauge'
+  echo '# HELP cloud_ref_unit_failed 1 if the unit is in the failed state.'
+  echo '# TYPE cloud_ref_unit_failed gauge'
+  for u in {{ metrics_units | join(' ') }}; do
+    s=$(systemctl is-active "$u" 2>/dev/null)
+    echo "cloud_ref_unit_active{unit=\"$u\"} $([ "$s" = active ] && echo 1 || echo 0)"
+    echo "cloud_ref_unit_failed{unit=\"$u\"} $([ "$s" = failed ] && echo 1 || echo 0)"
+  done
+{% if cloud_ref.role == 'edge_gw' %}
+  echo '# HELP cloud_ref_nft_counter_packets_total Named msp-edge counter, packets.'
+  echo '# TYPE cloud_ref_nft_counter_packets_total counter'
+  echo '# HELP cloud_ref_nft_counter_bytes_total Named msp-edge counter, bytes.'
+  echo '# TYPE cloud_ref_nft_counter_bytes_total counter'
+  nft -j list counters table inet msp-edge 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for o in d.get("nftables", []):
+    c = o.get("counter")
+    if c:
+        print("cloud_ref_nft_counter_packets_total{name=\"%s\"} %d" % (c["name"], c["packets"]))
+        print("cloud_ref_nft_counter_bytes_total{name=\"%s\"} %d" % (c["name"], c["bytes"]))'
+  echo '# HELP cloud_ref_edge_table_present msp-edge table with a policy-drop forward chain loaded.'
+  echo '# TYPE cloud_ref_edge_table_present gauge'
+  if nft list chain inet msp-edge forward 2>/dev/null | grep -q 'policy drop'; then echo 'cloud_ref_edge_table_present 1'; else echo 'cloud_ref_edge_table_present 0'; fi
+  echo '# HELP cloud_ref_edge_ip_forward net.ipv4.ip_forward (the forward gate).'
+  echo '# TYPE cloud_ref_edge_ip_forward gauge'
+  echo "cloud_ref_edge_ip_forward $(cat /proc/sys/net/ipv4/ip_forward)"
+{% endif %}
+} > "$t"
+chmod 0644 "$t"
+mv -f "$t" "$d/cloud-ref.prom"

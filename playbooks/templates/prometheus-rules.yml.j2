@@ -24,3 +24,26 @@ groups:
           site: a
         annotations:
           runbook_url: https://runbooks.msp.internal/site-a-telemetry
+  - name: coverage
+    rules:
+      # Card metrics-coverage: every kit host (but the powered-off probe) must deliver metrics.
+      # The page keeps the paging fields only; the host is named in the runbook URL's anchor.
+{% for h in groups['all'] | difference(groups['role_probe'] | default([])) | sort %}
+      - alert: PlatformMetricsMissing
+        expr: absent_over_time(up{instance=~"{{ h }}(\\.msp\\.internal)?"}[3m])
+        for: 1m
+        labels:
+          severity: warning
+          site: {{ hostvars[h].cloud_ref.site }}
+        annotations:
+          runbook_url: https://runbooks.msp.internal/metrics-missing#{{ h }}
+{% endfor %}
+      # A kit unit is down or failed on a platform host (textfile metrics). The page keeps the
+      # paging fields only; host and unit are named in the runbook URL's anchor.
+      - alert: PlatformUnitDown
+        expr: max by (instance, site, unit) (cloud_ref_unit_active{source="platform"}) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/unit-down#{{ '{{' }} $labels.instance {{ '}}' }}-{{ '{{' }} $labels.unit {{ '}}' }}

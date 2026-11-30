@@ -605,3 +605,43 @@
         dnf -y -q --refresh makecache >/dev/null
         /usr/local/sbin/cloud-ref-repo-freshness >/dev/null
       changed_when: false
+
+- name: Grafana repository only (hosts that patch from upstream or are not mirror clients yet)
+  # Card metrics-coverage: edge-gw-a and repo-sync-a patch from upstream by design, ca-b and
+  # edge-gw-b are not mirror clients yet. They get only the mirror's signed grafana repository,
+  # limited to Alloy; their base repositories stay as they are. Site B reaches repo-serve-a over
+  # wg0 (counted flows cab_to_repo, edgeb_to_repo).
+  hosts: "role_edge_gw:role_repo_sync:role_ca:!repo_clients"
+  become: true
+  gather_facts: false
+  vars:
+    mirror: "http://{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}/prod"
+  tasks:
+    - name: Mirror key and Grafana key (from Ansible, never from the mirror)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../lab/workstation/repo/{{ item }}"
+        dest: "/etc/pki/rpm-gpg/{{ item }}"
+        mode: "0644"
+      loop: [RPM-GPG-KEY-cloud-ref-mirror, RPM-GPG-KEY-grafana]
+
+    - name: The mirror's grafana repository, Alloy only
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/cloud-ref-grafana.repo
+        mode: "0644"
+        content: |
+          # Managed by repo.yml (metrics-coverage): Alloy from the Site A mirror only.
+          [cloud-ref-grafana]
+          name=cloud-ref mirror: Grafana (Alloy only)
+          baseurl={{ mirror }}/grafana/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-grafana file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cloud-ref-mirror
+          includepkgs=alloy
+          enabled=1
+
+    - name: Actual state (signed metadata verifies, only Alloy offered)
+      ansible.builtin.shell: |
+        set -eu
+        dnf -y -q --disablerepo='*' --enablerepo=cloud-ref-grafana --refresh makecache >/dev/null
+        [ "$(dnf -q --disablerepo='*' --enablerepo=cloud-ref-grafana repoquery --qf '%{name}' 2>/dev/null | sort -u | tr '\n' ' ')" = "alloy " ]
+      changed_when: false

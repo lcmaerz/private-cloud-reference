@@ -264,12 +264,13 @@
 
 - name: Host and service certificates
   # Every host the site CAs serve. A host certificate (host.crt, key 0600 root) on all of
-  # them; hosts running Alloy add certificates readable by the alloy group: tenant agents a
-  # client certificate, alloy-gw-a its receivers' server certificate plus one client
+  # them, and an alloy certificate readable by the alloy group (metrics-coverage: every host
+  # runs an Alloy agent or collector; on obs-core-b and alloy-gw-a it is also the receivers'
+  # server certificate). alloy-gw-a adds one client
   # certificate per tenant write pipeline (sec-/app-tenant-<t>.alloy-gw-a.msp.internal, each
   # of which obs-core-b's Nginx maps to one Loki OrgID) and metrics.alloy-gw-a.msp.internal
   # (Prometheus remote write). obs-core-b's Nginx uses its host certificate.
-  hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core
+  hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core:role_repo_sync:role_repo_serve
   become: true
   gather_facts: false
   vars:
@@ -289,8 +290,7 @@
          | selectattr('site', 'eq', site) | map(attribute='tenant') | unique | sort | list }}
     certs: >-
       {{ [{'file': 'host', 'name': fqdn, 'sans': sans}]
-         + ([{'file': 'alloy', 'name': fqdn, 'sans': [fqdn, cloud_ref.address], 'group': 'alloy'}]
-            if cloud_ref.role in ['app', 'alloy_gw'] else [])
+         + [{'file': 'alloy', 'name': fqdn, 'sans': [fqdn, cloud_ref.address], 'group': 'alloy'}]
          + (pipeline_certs if cloud_ref.role == 'alloy_gw' else []) }}
     pipeline_certs: >-
       {%- set out = [] -%}
@@ -325,6 +325,14 @@
       when: anchor.changed
       ansible.builtin.command: update-ca-trust extract
       changed_when: true
+
+    - name: cloud-ref directory (traversable; services such as Alloy read their certificates below it)
+      ansible.builtin.file:
+        path: /etc/cloud-ref
+        state: directory
+        owner: root
+        group: root
+        mode: "0711"
 
     - name: TLS directory
       ansible.builtin.file:
