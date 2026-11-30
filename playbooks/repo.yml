@@ -29,7 +29,7 @@
   # from upstream) and the probe (powered off, drills only); from Site B over wg0 obs-core-b
   # (flow obs_to_repo) and ca-b (siteb-mirror, flow cab_to_repo: it has no other way to patch).
   # edge-gw-b patches from upstream like edge-gw-a (a rebuilt gateway comes before wg0).
-  hosts: "site_a:role_obs_core:role_ca:!role_edge_gw:!role_repo_sync:!role_probe"
+  hosts: "site_a:role_obs_core:role_ca:role_dmz_proxy:!role_edge_gw:!role_repo_sync:!role_probe"
   become: true
   gather_facts: false
   tasks:

@@ -1,9 +1,11 @@
 # Site B VLANs on edge-gw-b's trunk (eth1). IPAM: third octet = VLAN ID, gateway .1.
-# role: platform | tenant | dmz. Forwarding only for the inter-site flows below (INV-05). 202 (DMZ) is on
-# the trunk but not configured until v0.2.
+# role: platform | tenant | dmz. Forwarding only for the flows below (INV-05). 210/220 hold the
+# DR copies of tenants A and B after a failover restore (lab/workstation/failover.sh).
 edge_vlans:
   - { id: 201, role: platform, name: platform }
+  - { id: 202, role: dmz, name: dmz }
   - { id: 210, role: tenant, name: tenant-a-dr, tenant: a }
+  - { id: 220, role: tenant, name: tenant-b-dr, tenant: b }
 
 # Exceptions to "nothing is forwarded" (INV-05), counted: obs-core-b's dead-man pings
 # (obs-metrics), to the monitor's pinned addresses only (vars/deadman.yml).
@@ -11,6 +13,18 @@ edge_wan_egress:
   - { name: deadman_b, vlan: 201, src: 10.90.201.10, dst: "{{ deadman_ips }}", proto: tcp, port: 443 }
   # obs-core-b's pager sink to the self-hosted ntfy box (ntfy-selfhost), its address only.
   - { name: ntfy_b, vlan: 201, src: 10.90.201.10, dst: "{{ ntfy_ips }}", proto: tcp, port: 8443 }
+
+# DMZ proxy (dmz-ingress-site-b): to the DR tenants' ingress ports only, plus ca-b and metrics.
+edge_internal_flows:
+  - { name: dmz_to_tenant_a, from_vlan: 202, src: 10.90.202.10, to_vlan: 210, dst: 10.90.210.21, proto: tcp, port: 8443 }
+  - { name: dmz_to_tenant_b, from_vlan: 202, src: 10.90.202.10, to_vlan: 220, dst: 10.90.220.21, proto: tcp, port: 8008 }
+  - { name: dmz_to_ca, from_vlan: 202, src: 10.90.202.10, to_vlan: 201, dst: 10.90.201.12, proto: tcp, port: 443 }
+  - { name: dmz_to_metrics, from_vlan: 202, src: 10.90.202.10, to_vlan: 201, dst: 10.90.201.10, proto: tcp, port: 43290 }
+
+# Public ingress: the router forwards tcp/443 to edge-gw-b, which DNATs it to the DMZ proxy
+# (counted). The WAN NIC's hypervisor firewall admits it only with SITE_B_INGRESS_OPEN=1.
+edge_ingress:
+  - { name: wan_to_dmz, vlan: 202, dst: 10.90.202.10, proto: tcp, port: 443 }
 
 # obs-core-b scrapes pve-site-b, pbs-b and audit-sink-b over the host's wg0 peer link
 # (hostplane-metrics; the host forwards to vmbr91 through msp_oob).
@@ -23,3 +37,5 @@ edge_intersite_flows:
   - { name: obs_to_repo, dir: out, vlan: 201, src: 10.90.201.10, dst: 10.90.101.11, proto: tcp, port: 80 }
   # ca-b fetches Alloy from the mirror's grafana repo (metrics-coverage).
   - { name: cab_to_repo, dir: out, vlan: 201, src: 10.90.201.12, dst: 10.90.101.11, proto: tcp, port: 80 }
+  # dmz-proxy-b installs HAProxy from the mirror (dmz-ingress-site-b).
+  - { name: dmzb_to_repo, dir: out, vlan: 202, src: 10.90.202.10, dst: 10.90.101.11, proto: tcp, port: 80 }

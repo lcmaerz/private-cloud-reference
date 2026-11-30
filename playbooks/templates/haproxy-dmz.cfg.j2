@@ -1,7 +1,7 @@
-# Managed by ingress.yml (card dmz-ingress). Public HTTPS for Site A, routed by SNI:
-#  - {{ ingress_names.a }}: C3, TLS passthrough to tenant-a-app-01 (its key never leaves it),
+# Managed by ingress.yml (cards dmz-ingress, dmz-ingress-site-b). Public HTTPS for Site {{ cloud_ref.site | upper }}, routed by SNI:
+#  - {{ ingress_names.a }}: C3, TLS passthrough to tenant A{{ ' (DR copy)' if cloud_ref.site == 'b' }} (its key stays on the tenant VM),
 #    PROXY protocol v2 carries the client address;
-#  - {{ ingress_names.b }}: C2, TLS ends here (own key), plain HTTP to tenant-b-app-01 with
+#  - {{ ingress_names.b }}: C2, TLS ends here (own key), plain HTTP to tenant B{{ ' (DR copy)' if cloud_ref.site == 'b' }} with
 #    X-Forwarded-For.
 # Anything else (unknown or missing SNI, not TLS) is closed without a certificate.
 global
@@ -37,14 +37,16 @@ frontend public
 
 backend tenant_a_passthrough
     mode tcp
-    server tenant-a-app-01 {{ ingress_tenant_a }}:{{ ingress_tenant_a_port }} send-proxy-v2
+    # Health check (with the PROXY header, so the tenant's nginx logs no broken header): a down
+    # backend (e.g. no DR copy on Site B) closes the connection at once instead of after retries.
+    server tenant-a {{ ingress_tenant_a }}:{{ ingress_tenant_a_port }} send-proxy-v2 check check-send-proxy inter 5s fall 2 rise 1
 
 backend tenant_b_terminate
     mode tcp
     server local abns@cloud-ref-b-tls send-proxy-v2
 
 frontend tenant_b_tls
-    bind abns@cloud-ref-b-tls accept-proxy ssl crt /etc/pki/tls/private/cloud-ref-ingress-app-b.pem alpn h2,http/1.1
+    bind abns@cloud-ref-b-tls accept-proxy ssl crt /etc/pki/tls/private/cloud-ref-ingress-{{ ingress_cert }}.pem alpn h2,http/1.1
     mode http
     option httplog
     option forwardfor
@@ -54,4 +56,4 @@ frontend tenant_b_tls
 
 backend tenant_b_http
     mode http
-    server tenant-b-app-01 {{ ingress_tenant_b }}:{{ ingress_tenant_b_port }}
+    server tenant-b {{ ingress_tenant_b }}:{{ ingress_tenant_b_port }} check inter 5s fall 2 rise 1

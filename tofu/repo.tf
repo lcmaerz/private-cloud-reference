@@ -110,6 +110,7 @@ module "repo_serve_a_firewall" {
     { type = "in", proto = "tcp", dport = "80", source = "10.90.201.10", comment = "package mirror for obs-core-b (Site B, over wg0)" },
     { type = "in", proto = "tcp", dport = "80", source = "10.90.201.12", comment = "grafana repo for ca-b (Site B, over wg0)" },
     { type = "in", proto = "tcp", dport = "80", source = "10.90.254.2", comment = "grafana repo for edge-gw-b (its wg0 address)" },
+    { type = "in", proto = "tcp", dport = "80", source = "10.90.202.10", comment = "package mirror for dmz-proxy-b (Site B DMZ, over wg0)" },
     { type = "in", proto = "tcp", dport = "22", source = "10.90.101.1", comment = "SSH via edge-gw-a (Ansible jump)" },
     { type = "in", proto = "tcp", dport = "22", source = local.repo_vms.sync.ip, comment = "one-way push from repo-sync-a (forced command)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a (host and alloy certificates, renewal)" },

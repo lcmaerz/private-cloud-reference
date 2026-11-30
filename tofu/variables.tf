@@ -81,6 +81,12 @@ variable "site_a_ingress_open" {
   default     = false
 }
 
+variable "site_b_ingress_open" {
+  description = "Admit tcp/443 (forwarded by the router) on edge-gw-b's WAN NIC (dmz-ingress-site-b; SITE_B_INGRESS_OPEN in .env)."
+  type        = bool
+  default     = false
+}
+
 variable "edge_day0_ssh" {
   description = "Temporary Day-0 SSH to edge-gw-a's WAN from operator_public_ip. Off by default: any plan without it closes the path again."
   type        = bool

@@ -53,3 +53,5 @@ edge_intersite_flows:
   # ca-b from VLAN 201, edge-gw-b itself from its wg0 address.
   - { name: cab_to_repo, dir: in, vlan: 101, src: 10.90.201.12, dst: 10.90.101.11, proto: tcp, port: 80 }
   - { name: edgeb_to_repo, dir: in, vlan: 101, src: 10.90.254.2, dst: 10.90.101.11, proto: tcp, port: 80 }
+  # dmz-proxy-b installs HAProxy from the mirror (dmz-ingress-site-b).
+  - { name: dmzb_to_repo, dir: in, vlan: 101, src: 10.90.202.10, dst: 10.90.101.11, proto: tcp, port: 80 }

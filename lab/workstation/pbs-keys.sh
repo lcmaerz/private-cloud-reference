@@ -39,7 +39,7 @@ scp -q "$repo/lab/bootstrap-pve-host.sh" "$target:cloud-ref/bootstrap-pve-host.s
 python3 -I - "$site" "$oob" "$target" "$b_target" <<'PY'
 import base64, re, subprocess, sys
 site, oob, target, b_target = sys.argv[1:5]
-tenants = {"site-a": ["tenant-a", "tenant-b"], "site-b": ["tenant-a"]}[site]
+tenants = {"site-a": ["tenant-a", "tenant-b"], "site-b": ["tenant-a", "tenant-b"]}[site]
 def sudo(t): return "" if t.split("@")[0] == "root" else "sudo -n "
 def ssh(t, cmd, inp=None):
     return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", t, cmd],

@@ -82,6 +82,7 @@ record pbs.acl.site_a_tenant_a "/datastore/cloud-ref/tenant-a:DatastoreBackup" "
 record pbs.acl.site_a_tenant_b "/datastore/cloud-ref/tenant-b:DatastoreBackup" "$(val "$p" 'acl_cloudref-site-a_pbs_tenant-b')"
 # DR (V-08): Site B's tenant-A token also reads (restores) what Site A backed up.
 record pbs.acl.site_b_tenant_a "/datastore/cloud-ref/tenant-a:DatastoreBackup /datastore/cloud-ref/tenant-a:DatastoreReader" "$(val "$p" 'acl_cloudref-site-b_pbs_tenant-a')"
+record pbs.acl.site_b_tenant_b "/datastore/cloud-ref/tenant-b:DatastoreBackup /datastore/cloud-ref/tenant-b:DatastoreReader" "$(val "$p" 'acl_cloudref-site-b_pbs_tenant-b')"
 record pbs.prune.tenant_a "tenant-a/daily/7/4/3" "$(val "$p" prune_cloud-ref-tenant-a)"
 record pbs.prune.tenant_b "tenant-b/daily/7/4/3" "$(val "$p" prune_cloud-ref-tenant-b)"
 record pbs.gc_daily daily "$(val "$p" gc)"
@@ -98,8 +99,8 @@ hostinfo() { # tenants...
   echo "job=$(pvesh get /cluster/backup/cloud-ref-tenant-a --output-format json 2>/dev/null | python3 -c 'import json,sys; j=json.load(sys.stdin); print("%s/%s/%s/%s" % (j.get("vmid"), j.get("storage"), j.get("schedule"), j.get("enabled", 1)))' 2>/dev/null)"
 }
 ha=$( { declare -f hostinfo; echo 'hostinfo tenant-a tenant-b'; } | ash)
-hb=$( { declare -f hostinfo; echo 'hostinfo tenant-a'; } | bsh)
-for pair in "a tenant-a" "a tenant-b" "b tenant-a"; do
+hb=$( { declare -f hostinfo; echo 'hostinfo tenant-a tenant-b'; } | bsh)
+for pair in "a tenant-a" "a tenant-b" "b tenant-a" "b tenant-b"; do
   set -- $pair; s=$1; t=$2
   h=$([ $s = a ] && echo "$ha" || echo "$hb")
   record "site_$s.$t.storage_active" active "$(val "$h" "st_$t")"
@@ -119,6 +120,8 @@ record token.site_a_tenant_a.start_gc 403 "$(tok site-a tenant-a POST '/admin/da
 record token.site_a_tenant_b.other_ns 403 "$(tok site-a tenant-b GET '/admin/datastore/cloud-ref/snapshots?ns=tenant-a')"
 record token.site_b_tenant_a.own_ns_dr 200 "$(tok site-b tenant-a GET '/admin/datastore/cloud-ref/snapshots?ns=tenant-a')"
 record token.site_b_tenant_a.other_ns 403 "$(tok site-b tenant-a GET '/admin/datastore/cloud-ref/snapshots?ns=tenant-b')"
+record token.site_b_tenant_b.own_ns_dr 200 "$(tok site-b tenant-b GET '/admin/datastore/cloud-ref/snapshots?ns=tenant-b')"
+record token.site_b_tenant_b.other_ns 403 "$(tok site-b tenant-b GET '/admin/datastore/cloud-ref/snapshots?ns=tenant-a')"
 
 # --- drill -----------------------------------------------------------------------------
 if [ $drill = 1 ]; then

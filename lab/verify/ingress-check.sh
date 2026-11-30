@@ -79,7 +79,7 @@ record proxy.ingress_keys "cloud-ref-ingress-app-b.key" "$(on dmz-proxy-a 'cd /e
 for t in a b; do
   n=$A; [ $t = b ] && n=$B
   body=$(curl -sS -m 15 -D "evidence/.ingress-h-$t" "https://$n/drill-$stamp-$t" 2>&1)
-  record "$t.chain_valid_and_routed" "tenant-$t-app-01" "$(printf '%s' "$body" | cut -d: -f1)"
+  record "$t.chain_valid_and_routed" "tenant-$t-app-01" "$(printf '%s' "$body" | cut -d: -f1 | cut -d. -f1)"
   record "$t.hsts" yes "$(grep -qi '^strict-transport-security: max-age=31536000' "evidence/.ingress-h-$t" && echo yes || echo no)"
   rm -f "evidence/.ingress-h-$t"
   if [ -n "${OPERATOR_PUBLIC_IP:-}" ]; then

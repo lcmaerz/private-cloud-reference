@@ -1142,7 +1142,7 @@ PBS_FINGERPRINT="${PBS_FINGERPRINT:-}"
 pbs_tenants() { # site -> tenant ids with a storage on that site's host
   case "$1" in
     site-a) printf '%s\n' tenant-a tenant-b ;;
-    site-b) printf '%s\n' tenant-a ;;   # tenant A DR (V-08)
+    site-b) printf '%s\n' tenant-a tenant-b ;;   # DR of both tenants (V-08, dmz-ingress-site-b)
   esac
 }
 
@@ -1154,7 +1154,7 @@ have_ns() { proxmox-backup-debug api get /admin/datastore/\$st/namespace --outpu
 for t in tenant-a tenant-b; do
   have_ns "\$t" || { proxmox-backup-debug api create /admin/datastore/\$st/namespace --name "\$t" >/dev/null; echo "made ns \$t"; }
 done
-for pair in site-a:tenant-a site-a:tenant-b site-b:tenant-a; do
+for pair in site-a:tenant-a site-a:tenant-b site-b:tenant-a site-b:tenant-b; do
   site=\${pair%:*}; t=\${pair#*:}; u="cloudref-\$site@pbs"
   # Users and tokens through the API: proxmox-backup-manager's text output panics on
   # generate-token and the subcommand takes no --output-format (PBS 4.2, F-36).
@@ -1177,8 +1177,10 @@ done
 # DR (V-08): Site B's tenant-A token restores what Site A backed up. PBS shows a DatastoreBackup
 # token only the groups it owns, so it gets DatastoreReader on that namespace (read and restore;
 # no prune, no delete). Its own backups stay DatastoreBackup.
-for id in "cloudref-site-b@pbs" "cloudref-site-b@pbs!tenant-a"; do
-  proxmox-backup-manager acl update "/datastore/\$st/tenant-a" DatastoreReader --auth-id "\$id" >/dev/null
+for t in tenant-a tenant-b; do
+  for id in "cloudref-site-b@pbs" "cloudref-site-b@pbs!\$t"; do
+    proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreReader --auth-id "\$id" >/dev/null
+  done
 done
 for t in tenant-a tenant-b; do
   id="cloud-ref-\$t"
@@ -1229,7 +1231,7 @@ NEXT
 # of TOKEN_DAYS. The new secrets wait in /root/cloud-ref/pbs/ (0600) for pbs-keys.sh, which
 # moves them into the Keychain and rewrites each host's storage password; until then the
 # hosts' backups fail (run pbs-keys.sh for both sites right after).
-PBS_PAIRS="site-a:tenant-a site-a:tenant-b site-b:tenant-a"
+PBS_PAIRS="site-a:tenant-a site-a:tenant-b site-b:tenant-a site-b:tenant-b"
 pbs_rotate_cfg() { # within force days -> script for pbs-b
   cat <<CFG
 set -eu
@@ -1549,7 +1551,8 @@ NET_MARKER="#cloud-ref: guest trunk (sdn stage). No physical port, no host IP, I
 sdn_vnets() { # site -> "vnet:tag:alias:token user with SDN.Use" lines
   case "$1" in
     site-a) printf '%s\n' "vnetta:110:tenant-a (C3):tofu-tenant@pve" "vnettb:120:tenant-b (C2):tofu-tenant-b@pve" ;;
-    site-b) printf '%s\n' "vnetadr:210:tenant-a DR (C3):tofu-tenant@pve" ;;
+    # vnetbdr: tenant B's DR copy (dmz-ingress-site-b), restored by the host admin only: no token ACL.
+    site-b) printf '%s\n' "vnetadr:210:tenant-a DR (C3):tofu-tenant@pve" "vnetbdr:220:tenant-b DR (C2):" ;;
   esac
 }
 
@@ -1725,7 +1728,7 @@ for v in json.load(sys.stdin):
 
   # ACLs: VNets exist now.
   while IFS=: read -r vnet tag alias acl; do
-    grant "/sdn/zones/$SDN_ZONE/$vnet" CloudRefNet "$acl"
+    [[ -z "$acl" ]] || grant "/sdn/zones/$SDN_ZONE/$vnet" CloudRefNet "$acl"
   done < <(sdn_vnets "$site")
   grant "/sdn/zones/localnetwork/$GUEST_BRIDGE" CloudRefNet tofu-platform@pve
 
@@ -1753,7 +1756,7 @@ for v in json.load(sys.stdin):
 [OK] sdn stage done on $node ($site): $GUEST_BRIDGE (VLAN-aware, no port, no address, IPv6 off),
      zone $SDN_ZONE, VNets $(sdn_vnets "$site" | cut -d: -f1,2 | tr '\n' ' ')
      host not a router on guest networks: no address, IPv6 off, IPv4 forwarding off ($GUEST_SYSCTL)
-     tenant ACLs: $(sdn_vnets "$site" | awk -F: '{print $1 "=" $4}' | tr '\n' ' ')
+     tenant ACLs: $(sdn_vnets "$site" | awk -F: '$4 != "" {print $1 "=" $4}' | tr '\n' ' ')
      platform ACL on: localnetwork/$GUEST_BRIDGE
 
 Check from the workstation: lab/verify/sdn-check.sh $site

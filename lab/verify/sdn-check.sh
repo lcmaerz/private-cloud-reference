@@ -15,7 +15,7 @@ repo=$(cd "$here/../.." && pwd)
 
 case "${1:-}" in
   site-a) host_ip=10.90.253.1; own=vnetta; other=vnettb ;;
-  site-b) host_ip=10.90.253.2; own=vnetadr; other="" ;;
+  site-b) host_ip=10.90.253.2; own=vnetadr; other=vnetbdr ;;
   *) echo "usage: $0 site-a|site-b" >&2; exit 2 ;;
 esac
 site=$1

@@ -1,0 +1,15 @@
+# RouterOS 7: public HTTPS to edge-gw-b on the Site B LAN (card dmz-ingress-site-b).
+# Placeholders: <PUBLIC_IP> the router's static public IPv4, <EDGE_B_LAN_IP> edge-gw-b's WAN
+# address (SITE_B_EDGE_WAN_ADDR), <LAN_SUBNET> the Site B LAN. A filled-in copy
+# (lab/router/mikrotik-ingress-b.rsc) is gitignored (NG-04).
+#
+# tcp/443 on the public address must not be in use on the router itself (check /ip service:
+# www-ssl, and any other dst-nat of 443). edge-gw-b DNATs it on to dmz-proxy-b, which answers
+# only the kit's names (unknown SNI closed). The hairpin rule lets LAN clients use the public
+# name; they then appear to the proxy with the router's LAN address.
+/ip firewall nat
+add chain=dstnat dst-address=<PUBLIC_IP> protocol=tcp dst-port=443 \
+    action=dst-nat to-addresses=<EDGE_B_LAN_IP> to-ports=443 \
+    comment="cloud-ref: public HTTPS ingress to edge-gw-b"
+add chain=srcnat src-address=<LAN_SUBNET> dst-address=<EDGE_B_LAN_IP> protocol=tcp dst-port=443 \
+    action=masquerade comment="cloud-ref: HTTPS hairpin from LAN to edge-gw-b"

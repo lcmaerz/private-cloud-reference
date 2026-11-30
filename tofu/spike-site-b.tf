@@ -9,9 +9,10 @@ locals {
   site_b_template_vmid = 8290
   site_b_vmid_range    = [8200, 8299]
   site_b_vmids = {
-    edge_gw_b  = 8201
-    obs_core_b = 8210
-    ca_b       = 8212
+    edge_gw_b   = 8201
+    dmz_proxy_b = 8202
+    obs_core_b  = 8210
+    ca_b        = 8212
   }
 }
 
@@ -75,7 +76,7 @@ resource "proxmox_virtual_environment_vm" "edge_gw_b" {
     # eth0: WAN on vmbr0 (the Site B LAN, behind the router).
     merge(local.nic, { bridge = "vmbr0", firewall = true }),
     # eth1: trunk on vmbr90 for the Site B VLANs; nftables on the gateway is the filter.
-    merge(local.nic, { bridge = "vmbr90", trunks = "201;202;210" }),
+    merge(local.nic, { bridge = "vmbr90", trunks = "201;202;210;220" }),
   ]
 
   initialization {
@@ -114,6 +115,9 @@ module "edge_gw_b_wan_firewall" {
   rules = concat(
     [{ type = "in", proto = "udp", dport = tostring(var.site_b_wg0_port), comment = "wg0 (Plane 2/3), forwarded by the router" }],
     var.edge_b_day0_ssh ? [{ type = "in", proto = "tcp", dport = "22", source = var.operator_lan_ip, comment = "TEMPORARY Day-0 SSH from the workstation on the LAN (edge_b_day0_ssh)" }] : [],
+    # Public ingress (dmz-ingress-site-b): the router forwards tcp/443 here; edge-gw-b DNATs it to
+    # dmz-proxy-b. Closed unless SITE_B_INGRESS_OPEN=1 in .env.
+    var.site_b_ingress_open ? [{ type = "in", proto = "tcp", dport = "443", comment = "public HTTPS ingress -> dmz-proxy-b (site_b_ingress_open)" }] : [],
     [
       { type = "out", dest = var.site_b_edge_wan_gateway, comment = "LAN gateway (router)" },
       { type = "out", action = "DROP", dest = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10", comment = "nothing else private: not the operator's LAN" },

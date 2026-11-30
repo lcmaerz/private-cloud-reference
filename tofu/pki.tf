@@ -173,6 +173,7 @@ module "ca_b_firewall" {
   addresses = ["10.90.${local.ca_vms.b.vlan}.12"]
   rules = [
     { type = "in", proto = "tcp", dport = "443", source = "10.90.${local.ca_vms.b.vlan}.0/24", comment = "step-ca for its own VLAN (platform hosts, edge-gw-b)" },
+    { type = "in", proto = "tcp", dport = "443", source = local.dmz_b.ip, comment = "step-ca for dmz-proxy-b (host and alloy certificates)" },
     { type = "in", proto = "tcp", dport = "22", source = "10.90.${local.ca_vms.b.vlan}.1", comment = "SSH via edge-gw-b (Ansible jump)" },
     { type = "out", proto = "udp", dport = "53", dest = "10.90.${local.ca_vms.b.vlan}.1", comment = "DNS on edge-gw-b" },
     { type = "out", proto = "tcp", dport = "53", dest = "10.90.${local.ca_vms.b.vlan}.1", comment = "DNS on edge-gw-b" },

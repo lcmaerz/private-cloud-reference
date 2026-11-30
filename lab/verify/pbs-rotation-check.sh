@@ -51,7 +51,7 @@ pbs() { # script -> stdout (root on pbs-b through pve-site-b's admin key)
 pq() { # PromQL on obs-core-b -> "labels value" lines
   on obs-core-b "curl -fsG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=$1' | python3 -c 'import json,sys; [print(\",\".join(\"%s=%s\" % kv for kv in sorted(r[\"metric\"].items())), r[\"value\"][1]) for r in json.load(sys.stdin)[\"data\"][\"result\"]]'"
 }
-TOKENS="site-a:tenant-a site-a:tenant-b site-b:tenant-a"
+TOKENS="site-a:tenant-a site-a:tenant-b site-b:tenant-a site-b:tenant-b"
 code() { # site tenant [secret-from-var] -> HTTP status of an authenticated API call with that secret
   local site=$1 t=$2
   { if [ -n "${3:-}" ]; then printf '%s' "$3"; else security find-generic-password -s cloud-ref-pbs -a "$site/$t" -w 2>/dev/null; fi; } \
@@ -113,7 +113,7 @@ for pair in $TOKENS; do
   record "force.${pair}.fresh_expiry" yes "$(d=$(expiry_days ${pair%:*} ${pair#*:}); [ "${d:-0}" -ge 85 ] && echo yes || echo "no ($d)")"
 done
 record "force.storages_site_a_active" "pbs-tenant-a=active pbs-tenant-b=active" "$(storages_active site-a)"
-record "force.storages_site_b_active" "pbs-tenant-a=active" "$(storages_active site-b)"
+record "force.storages_site_b_active" "pbs-tenant-a=active pbs-tenant-b=active" "$(storages_active site-b)"
 record "force.acls_unchanged" "$acl_before" "$(acls)"
 record "force.no_secret_left_on_host" 0 "$(s="sudo -n "; [ "${SITE_B_SSH%@*}" = root ] && s=""; ssh -o BatchMode=yes "$SITE_B_SSH" "${s}ls /root/cloud-ref/pbs/ 2>/dev/null | grep -c 'site-.*\.secret'")"
 pbs "systemctl start cloud-ref-hp-metrics.service" >/dev/null

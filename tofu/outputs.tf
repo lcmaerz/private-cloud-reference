@@ -123,6 +123,15 @@ locals {
         jump       = proxmox_virtual_environment_vm.edge_gw_a.name
         vm_id      = proxmox_virtual_environment_vm.dmz_proxy_a.vm_id
       }
+      (proxmox_virtual_environment_vm.dmz_proxy_b.name) = {
+        site       = "b"
+        role       = "dmz_proxy"
+        tenant     = null
+        data_class = null
+        address    = local.dmz_b.ip
+        jump       = proxmox_virtual_environment_vm.edge_gw_b.name
+        vm_id      = proxmox_virtual_environment_vm.dmz_proxy_b.vm_id
+      }
       (proxmox_virtual_environment_vm.probe_a_110.name) = {
         site       = "a"
         role       = "probe"

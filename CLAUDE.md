@@ -117,8 +117,9 @@ VLAN IDs ≤ 251 (`252` vmbr91, `253` wg-oob, `254` wg0).
 | 110 `10.90.110.0/24` | A | Tenant A (C3): `.21` tenant-a-app-01, `.250` probe-a-110 |
 | 120 `10.90.120.0/24` | A | Tenant B (C2): `.21` tenant-b-app-01 |
 | 201 `10.90.201.0/24` | B | `.1` edge-gw-b, `.10` obs-core-b, `.12` ca-b |
-| 202 `10.90.202.0/24` | B | DMZ ingress (v0.2) |
-| 210 `10.90.210.0/24` | B | Tenant A DR: `.21` tenant-a-dr-01 (v0.2) |
+| 202 `10.90.202.0/24` | B | DMZ ingress (DR): `.10` dmz-proxy-b |
+| 210 `10.90.210.0/24` | B | Tenant A DR: `.21` tenant-a-dr-01 (8231, only after a failover restore) |
+| 220 `10.90.220.0/24` | B | Tenant B DR: `.21` tenant-b-dr-01 (8241, only after a failover restore) |
 
 `vmbr90`: VLAN-aware, no physical NIC, no host IP, IPv6 disabled. Internal DNS
 `*.msp.internal` (and `*.svc.msp.internal` for DR aliases) served non-recursively by `edge-gw-*`.
@@ -266,6 +267,7 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 | dmz-proxy-a | A | 102 | 8102 `.10`: HAProxy, public HTTPS by SNI (C3 passthrough, C2 termination), no WAN |
 | probe-a-110 | A | 110, `firewall=0` | permanent, **powered off** (`started=false`, `on_boot=false`); started only for drills |
 | edge-gw-b | B | vmbr0 + vmbr90 trunk | as edge-gw-a |
+| dmz-proxy-b | B | 202 | 8202 `.10`: HAProxy, DR side of the public names (own app-b key), no WAN |
 | obs-core-b | B | 201 only | 8210 `.10`: Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
 | ca-b | B | 201 | step-ca intermediate B |
 | pbs-b | B | vmbr91 only | PBS on Debian 13 (8220, `.20`), datastore `cloud-ref` (200 GiB disk) |
@@ -433,8 +435,18 @@ DNS-01 at deSEC from CSRs (`lab/workstation/ingress-certs.sh`; lego, ACME accoun
 token` via `desec-token.sh`, policy-scoped to the two A records + their `_acme-challenge` TXT);
 daily LaunchAgent `cloud-ref.ingress-renew` 03:15 (installed by `install-schedule.sh`) renews below
 30 days; textfile metric `cloud_ref_ingress_cert_expiry_timestamp_seconds`, alerts
-`IngressCertExpiring` (< 21 d) / `IngressCertExpired`. Drill V-09 `lab/verify/ingress-check.sh` (42
+`IngressCertExpiring` (< 21 d) / `IngressCertExpired`. Drill V-09 `lab/verify/ingress-check.sh` (41
 checks) runs daily in the evidence runner.
+Site B (2026-11-30, card dmz-ingress-site-b): router dst-nat WAN 443 → edge-gw-b (filled
+`lab/router/mikrotik-ingress-b.rsc`, gitignored; the operator disabled two stale WAN 80/443 forwards
+to a LAN host, F-64) → DNAT → dmz-proxy-b (8202) → DR VLANs 210/220 (`vnetadr`, new `vnetbdr`, no
+token ACL). `SITE_B_INGRESS_OPEN=1`. Backends health-checked (F-63). Failover = operator:
+`lab/workstation/failover.sh status|to-b [--fresh]|to-a|cleanup` (restore as V-08 for both tenants,
+DR copies 8231/8241 with a hypervisor firewall written before boot, checks from the ntfy box,
+deSEC A records switch only after a correct answer; cleanup waits out TTL 3600). Site B PBS
+token `cloudref-site-b@pbs!tenant-b` (DatastoreReader on tenant-b for DR), storage `pbs-tenant-b`
+on Site B, key escrowed. Drill V-10 `lab/verify/failover-check.sh` (23 checks, weekly; RTO 108 s;
+no real DNS switch).
 
 ---
 
@@ -570,6 +582,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/workstation/promote.sh`, `playbooks/files/repo/cloud-ref-promotion-verify`, `lab/verify/promotion-check.sh` | Four-eyes promotion: request (snapshot + manifest hash) signed by two approvers; verified on repo-sync-a before promoting and on repo-serve-a before accepting a tree. Drill (15 checks): five bad promotions refused, an unapproved push by repo-sync-a root refused, ca-b a full mirror client. |
 | `lab/verify/v08-check.sh` | V-08 (18 checks): marker + fresh backup on Site A, temporary restore storage on Site B with Site A's key from the Keychain escrow, restore to 8230 on `vnetadr` link down, marker sha256 from the restored disk (ro loop mount) before boot, agent answers, RTO < 15 min, Site B's own key refused, everything temporary removed. |
 | `lab/evidence/run.sh`, `suites.conf`, `accepted.conf`, `install-schedule.sh` | Scheduled evidence runner (DORA Art. 25): LaunchAgents daily 04:30 / weekly Sunday 05:30 on the workstation (agent + Keychain keys loaded, wg-oob preflight), per-suite logs + evidence JSON, accepted failures (F-18 only), signed bundle (`~/.ssh/cloud-ref-evidence`) archived on audit-sink-b (`/var/lib/cloud-ref/evidence`, hash-chained manifest), ntfy page on failure, Healthchecks check `cloud-ref-evidence` (success or /fail). Log: `~/Library/Logs/cloud-ref-evidence.log`. |
+| `tofu/dmz-site-b.tf`, `lab/workstation/failover.sh`, `lab/verify/failover-check.sh`, `lab/router/mikrotik-ingress-b.rsc.example` | Site B DR ingress and operator-triggered failover (see Ingress). |
 | `tofu/dmz.tf`, `playbooks/ingress.yml`, `lab/workstation/{desec-token,ingress-certs}.sh`, `lab/verify/ingress-check.sh` | DMZ ingress (Site A): proxy VM + firewall, edge DNAT/flows in `vars/site-a.yml` (`edge_ingress`), keys/CSRs on the hosts, ACME on the workstation, deploy, renewal, V-09 drill (see Ingress). |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
@@ -706,6 +719,13 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `ssh-add --apple-load-keychain`. Drills that compare Healthchecks states ignore `cloud-ref-evidence`.
 - PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
   come with `pbs-keys`.
+
+**Lab findings (dmz-ingress-site-b, 2026-11-30):**
+- RFC F-62 (nginx reload could not rebind to the port-only listen; now verified by socket), F-63
+  (HAProxy health checks for fail-fast), F-64 (stale router forwards; reset TTL one hop beyond the
+  router's ping TTL pointed at a LAN host).
+- nginx `$hostname` is the FQDN (`tenant-a-app-01.msp.internal`): checks compare the first label.
+- The ntfy box has no tcpdump; edge-gw-a works as an external vantage point with captures.
 
 **Lab findings (dmz-ingress, 2026-11-30):**
 - RFC F-61: `repo.yml -e sync=true` on a promotion day rebuilt the snapshot dir prod pointed at

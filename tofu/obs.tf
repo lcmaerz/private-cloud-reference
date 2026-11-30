@@ -194,6 +194,7 @@ module "obs_core_b_firewall" {
   rules = [
     { type = "in", proto = "tcp", dport = "443", source = local.alloy_gw_a.ip, comment = "pushes from alloy-gw-a (over wg0)" },
     { type = "in", proto = "tcp", dport = tostring(local.platform_metrics.b.port), source = local.platform_metrics.b.net, comment = "platform metrics receiver: Site B platform VLAN only" },
+    { type = "in", proto = "tcp", dport = tostring(local.platform_metrics.b.port), source = local.dmz_b.ip, comment = "platform metrics receiver: dmz-proxy-b" },
     { type = "in", proto = "tcp", dport = "22", source = local.obs_core_b.gw, comment = "SSH via edge-gw-b (Ansible jump)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.201.12", comment = "step-ca ca-b" },
     { type = "out", proto = "tcp", dport = "443", dest = local.deadman_ips, comment = "dead-man pings (hc-ping.com)" },

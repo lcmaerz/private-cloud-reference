@@ -5,11 +5,13 @@
 #   lab/workstation/ingress-certs.sh --force    issue both certificates now
 #   lab/workstation/ingress-certs.sh --check    days left per certificate (exit 1 below 21)
 #
-#  1. deSEC: A records app-a/app-b.<INGRESS_DOMAIN> -> edge-gw-a's WAN address (token from the
-#     Keychain cloud-ref-desec/token; scoped by deSEC token policies to these records and their
-#     _acme-challenge TXT records);
-#  2. ingress.yml --tags csr: keys stay on the hosts (tenant A: app-a, C3; dmz-proxy-a: app-b),
-#     CSRs come to lab/workstation/ingress/csr/;
+#  1. deSEC: A records app-a/app-b.<INGRESS_DOMAIN> -> edge-gw-a's WAN address if missing (token
+#     from the Keychain cloud-ref-desec/token; scoped by deSEC token policies to these records and
+#     their _acme-challenge TXT records). Existing records are left alone: where they point is
+#     failover.sh's decision;
+#  2. ingress.yml --tags csr: keys stay on the hosts (tenant A: app-a, C3; dmz-proxy-a: app-b;
+#     dmz-proxy-b: app-b-site-b, its own key for the same name), CSRs come to
+#     lab/workstation/ingress/csr/;
 #  3. lego with the CSR, DNS-01 at deSEC, Let's Encrypt (ACME account in
 #     ~/Library/Application Support/cloud-ref/acme, no contact address) for each certificate
 #     with < 30 days left, a key that no longer matches, or --force;
@@ -35,7 +37,9 @@ wan=${SITE_A_EDGE_WAN_ADDR%/*}
 d=lab/workstation/ingress; acme="$HOME/Library/Application Support/cloud-ref/acme"
 mkdir -p "$d/csr" "$d/certs" "$acme"; chmod 700 "$acme"
 mode=${1:-}
-names="app-a app-b"
+# Certificate ids (CSR file names); the public name is app-<a|b>.<INGRESS_DOMAIN>.
+ids() { (cd "$d/csr" 2>/dev/null && ls -- *.csr 2>/dev/null | sed 's/\.csr$//'); }
+name_of() { echo "app-$(echo "$1" | cut -c5).$INGRESS_DOMAIN"; }
 
 days_left() { # cert file -> whole days left (or -1)
   [ -s "$1" ] || { echo -1; return; }
@@ -45,7 +49,7 @@ days_left() { # cert file -> whole days left (or -1)
 
 if [ "$mode" = --check ]; then
   rc=0
-  for n in $names; do l=$(days_left "$d/certs/$n.crt"); echo "$n.$INGRESS_DOMAIN: $l days left"; [ "$l" -ge 21 ] || rc=1; done
+  for n in $(ids); do l=$(days_left "$d/certs/$n.crt"); echo "$n ($(name_of "$n")): $l days left"; [ "$l" -ge 21 ] || rc=1; done
   exit $rc
 fi
 
@@ -63,10 +67,10 @@ def get(sn):
     except urllib.error.HTTPError as e:
         if e.code == 404: return []
         raise
-todo = [w for w in want if get(w["subname"]) != w["records"]]
+todo = [w for w in want if not get(w["subname"])]
 if todo:
     urllib.request.urlopen(urllib.request.Request("https://desec.io/api/v1/domains/%s/rrsets/" % z, data=json.dumps(todo).encode(), headers=h, method="PATCH"), timeout=20)
-for w in want: print("  %s.%s A %s (%s)" % (w["subname"], z, ip, "set" if w in todo else "unchanged"))'
+for w in want: print("  %s.%s A %s" % (w["subname"], z, ("set to %s (Site A)" % ip) if w in todo else "exists (left to failover.sh)"))'
 
 echo "==> 2. Keys and CSRs on the hosts"
 ansible-playbook playbooks/ingress.yml --tags csr >"$d/csr.log" 2>&1 || { tail -20 "$d/csr.log"; exit 1; }
@@ -74,7 +78,7 @@ echo "  CSRs: $(cd "$d/csr" && ls | tr "\n" " ")"
 
 echo "==> 3. Issue or renew"
 changed=0
-for n in $names; do
+for n in $(ids); do
   c="$d/certs/$n.crt"; r="$d/csr/$n.csr"; l=$(days_left "$c"); why=""
   if [ "$mode" = --force ]; then why="forced"
   elif [ "$l" -lt 0 ]; then why="none yet"
