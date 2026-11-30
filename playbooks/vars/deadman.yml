@@ -1,3 +1,5 @@
+# Third-party endpoints obs-core-b and alloy-gw-a may reach (cards obs-metrics, alert-paging).
+#
 # Dead-man monitor in the third location (card obs-metrics): Healthchecks.io, pinged over HTTPS
 # with an empty body from alloy-gw-a (Site A) and obs-core-b (Site B). Their only internet path:
 # edge-gw-* forwards them to exactly these addresses on 443 (edge_wan_egress) and their
@@ -6,3 +8,9 @@
 # so a change on the provider's side fails loud (missing pings page).
 deadman_host: hc-ping.com
 deadman_ips: [159.69.66.229, 176.9.71.146, 178.63.26.145, 188.40.122.95]
+
+# Paging channel for Alertmanager's alerts (card alert-paging): ntfy.sh, pinged by obs-core-b's
+# pager sink with the paging fields only. Same rules: edge-gw-b exception with this set, the
+# hypervisor rule (tofu/obs.tf local.ntfy_ips: keep in sync), names pinned in the sink.
+ntfy_host: ntfy.sh
+ntfy_ips: [129.212.146.227, 144.126.249.138, 159.203.148.75]

@@ -1,7 +1,8 @@
 # Managed by obs.yml (cards v03-v05, obs-metrics). Alertmanager on loopback.
 # Watchdog -> the dead-man forwarder (127.0.0.1:9098), which pings the third-location monitor;
-# everything else -> the local pager sink (cloud-ref-pager on 127.0.0.1:9099), which logs alert
-# name, severity, site, tenant and runbook URL to the journal.
+# everything else -> the pager sink (cloud-ref-pager on 127.0.0.1:9099), which logs alert name,
+# severity, site, tenant and runbook URL to the journal and pages the operator through ntfy with
+# the same fields only (card alert-paging).
 route:
   receiver: pager-sink
   group_by: [alertname, tenant]

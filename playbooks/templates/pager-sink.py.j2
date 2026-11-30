@@ -1,0 +1,90 @@
+#!/usr/bin/python3 -I
+# Managed by obs.yml (cards v03-v05, alert-paging). Alertmanager's pager receiver on
+# 127.0.0.1:9099. Per alert it writes one journal line with the paging fields only (alert name,
+# severity, site, tenant, status, runbook URL, start) and pages the operator through ntfy with
+# the same fields, nothing else from the payload. The ntfy topic is a secret: it arrives as the
+# systemd credential "topic" and goes to curl on stdin, never in argv. ntfy's addresses are
+# pinned (no DNS; obs-core-b's only way out besides the dead-man monitor). If ntfy fails, the
+# receiver answers 503 so Alertmanager retries; alerts already delivered are not paged twice.
+import json, os, re, subprocess, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+FIELDS = ("alertname", "severity", "site", "tenant")
+PRIORITY = {"critical": "5", "warning": "4"}
+SAFE = re.compile(r"[^A-Za-z0-9_.:/ -]")
+NTFY_HOST = "{{ ntfy_host }}"
+NTFY_IPS = "{{ ntfy_ips | join(',') }}"
+sent = {}  # (fingerprint, status, startsAt) -> time delivered to ntfy
+
+
+def topic():
+    d = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    try:
+        return open(os.path.join(d, "topic")).read().strip()
+    except OSError:
+        return ""
+
+
+def clean(v):
+    return SAFE.sub("", str(v))[:120]
+
+
+def ntfy(rec):
+    t = topic()
+    if not re.fullmatch(r"cloud-ref-[a-z0-9]{32}", t):
+        print("ntfy: no valid topic credential", file=sys.stderr, flush=True)
+        return False
+    firing = rec["status"] == "firing"
+    title = "%s: %s" % ("FIRING" if firing else "resolved", rec["alertname"])
+    body = "severity=%s site=%s tenant=%s\nrunbook: %s" % (
+        rec["severity"] or "-", rec["site"] or "-", rec["tenant"] or "-", rec["runbook_url"] or "-")
+    cfg = "\n".join([
+        'url = "https://%s/%s"' % (NTFY_HOST, t),
+        'header = "Title: %s"' % title,
+        'header = "Priority: %s"' % (PRIORITY.get(rec["severity"], "3") if firing else "2"),
+        'header = "Tags: %s"' % ("rotating_light" if firing else "white_check_mark"),
+        'data = "%s"' % body.replace("\n", "\\n"),
+    ]) + "\n"
+    r = subprocess.run(["curl", "-fsS", "-m", "10", "--retry", "2", "--retry-delay", "1", "-o", "/dev/null",
+                        "--proto", "=https", "--resolve", "%s:443:%s" % (NTFY_HOST, NTFY_IPS), "-K", "-"],
+                       input=cfg, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("ntfy delivery failed (curl %d)" % r.returncode, file=sys.stderr, flush=True)
+    return r.returncode == 0
+
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        try:
+            d = json.loads(self.rfile.read(n))
+        except Exception as e:
+            print("bad payload: %s" % type(e).__name__, file=sys.stderr, flush=True)
+            self.send_response(400); self.end_headers(); return
+        ok = True
+        now = time.time()
+        for k in [k for k, v in sent.items() if now - v > 3600]:
+            del sent[k]
+        for a in d.get("alerts", []):
+            l = a.get("labels", {})
+            rec = {k: clean(l.get(k, "")) for k in FIELDS}
+            rec["status"] = clean(a.get("status", ""))
+            rec["runbook_url"] = clean(a.get("annotations", {}).get("runbook_url", ""))
+            rec["starts_at"] = clean(a.get("startsAt", ""))
+            key = (a.get("fingerprint", ""), rec["status"], rec["starts_at"])
+            if key in sent:
+                continue
+            print("page " + json.dumps(rec, sort_keys=True), flush=True)
+            if ntfy(rec):
+                sent[key] = now
+                print("ntfy delivered %s %s" % (rec["alertname"], rec["status"]), flush=True)
+            else:
+                ok = False
+        self.send_response(200 if ok else 503)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+HTTPServer(("127.0.0.1", 9099), H).serve_forever()

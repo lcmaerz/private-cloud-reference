@@ -239,55 +239,51 @@
           ARGS='--config.file=/etc/prometheus/alertmanager.yml --storage.path=/var/lib/alertmanager --web.listen-address=127.0.0.1:9093 --cluster.listen-address='
       notify: Restart alertmanager
 
-    - name: Pager sink (logs only the paging fields)
-      ansible.builtin.copy:
+    - name: Pager sink (paging fields to the journal and to ntfy)
+      ansible.builtin.template:
+        src: pager-sink.py.j2
         dest: /usr/local/sbin/cloud-ref-pager-sink
         mode: "0755"
-        content: |
-          #!/usr/bin/python3 -I
-          # Managed by obs.yml. Alertmanager's webhook receiver on 127.0.0.1:9099: one journal
-          # line per alert with the paging template's fields only (alert name, severity, site,
-          # tenant, runbook URL), never the rest of the payload.
-          import json, sys
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          FIELDS = ("alertname", "severity", "site", "tenant")
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", 0))
-                  try:
-                      d = json.loads(self.rfile.read(n))
-                      for a in d.get("alerts", []):
-                          l = a.get("labels", {})
-                          rec = {k: l.get(k, "") for k in FIELDS}
-                          rec["status"] = a.get("status", "")
-                          rec["runbook_url"] = a.get("annotations", {}).get("runbook_url", "")
-                          rec["starts_at"] = a.get("startsAt", "")
-                          print("page " + json.dumps(rec, sort_keys=True), flush=True)
-                      self.send_response(200)
-                  except Exception as e:
-                      print("bad payload: %s" % type(e).__name__, file=sys.stderr, flush=True)
-                      self.send_response(400)
-                  self.end_headers()
-              def log_message(self, *a):
-                  pass
-          HTTPServer(("127.0.0.1", 9099), H).serve_forever()
+      notify: Restart pager sink
+
+    - name: ntfy topic directory
+      ansible.builtin.file:
+        path: /etc/cloud-ref/ntfy
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: ntfy topic (from the workstation Keychain; a secret, see lab/workstation/ntfy-topic.sh)
+      ansible.builtin.copy:
+        dest: /etc/cloud-ref/ntfy/topic
+        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a topic -w 2>/dev/null || true') }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a topic >/dev/null 2>&1 && echo yes || echo no') == 'yes'
+      notify: Restart pager sink
 
     - name: Pager sink unit
       ansible.builtin.copy:
         dest: /etc/systemd/system/cloud-ref-pager-sink.service
         mode: "0644"
         content: |
-          # Managed by obs.yml
+          # Managed by obs.yml (cards v03-v05, alert-paging)
           [Unit]
-          Description=cloud-ref: local pager sink for Alertmanager (loopback)
+          Description=cloud-ref: pager sink for Alertmanager (loopback; journal + ntfy)
           [Service]
           ExecStart=/usr/local/sbin/cloud-ref-pager-sink
           SyslogIdentifier=cloud-ref-pager
           DynamicUser=yes
+          # The topic reaches the dynamic user only as a credential (root-only file on disk).
+          LoadCredential=topic:/etc/cloud-ref/ntfy/topic
           Restart=always
           [Install]
           WantedBy=multi-user.target
       register: sinkunit
+      notify: Restart pager sink
 
     - name: Loki config
       ansible.builtin.template:
@@ -396,6 +392,11 @@
       ansible.builtin.systemd_service:
         name: grafana-server
         state: restarted
+    - name: Restart pager sink
+      ansible.builtin.systemd_service:
+        name: cloud-ref-pager-sink
+        state: restarted
+        daemon_reload: true
     - name: Restart deadman forwarder
       ansible.builtin.systemd_service:
         name: cloud-ref-deadman-forwarder
