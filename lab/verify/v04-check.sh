@@ -75,7 +75,7 @@ wait_fresh() { # -> seconds waited until delivery <= 45 s (or "none")
 wait_all_up() {
   local i st
   i=0
-  while [ $i -lt 30 ]; do st=$(hc); [ "$st" = "site-a-alive=up site-a-to-b=up site-b-alive=up" ] && break; pause 10; i=$((i + 1)); done
+  while [ $i -lt 30 ]; do st=$(hc); [ "$st" = "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" ] && break; pause 10; i=$((i + 1)); done
   echo "$st"
 }
 cut() {
@@ -127,7 +127,7 @@ phase() { # name seconds
   fi
   w=$(wait_fresh)
   record "$p.before.delivery_fresh" yes "$([ "$w" != none ] && echo yes || echo no)"
-  record "$p.before.monitor_all_up" "site-a-alive=up site-a-to-b=up site-b-alive=up" "$(wait_all_up)"
+  record "$p.before.monitor_all_up" "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" "$(wait_all_up)"
   pid0=$(alloy_pid); rss0=$(alloy_rss_kb); in0=$(samples_in)
 
   t0=$(date +%s)

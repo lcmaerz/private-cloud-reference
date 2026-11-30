@@ -79,7 +79,7 @@ for h in alloy-gw-a obs-core-b; do
   record "$h.ping_urls_root_0600" yes "$(on $h "s=\$(stat -c '%U %a' /etc/cloud-ref/deadman/*.url | sort -u); [ \"\$s\" = 'root 600' ] && [ \"\$(stat -c '%a' /etc/cloud-ref/deadman)\" = 700 ] && echo yes || echo \"no (\$s)\"")"
 done
 record "alloy-gw-a.url_files" "site-a-alive.url site-a-to-b.url" "$(on alloy-gw-a "ls /etc/cloud-ref/deadman | tr '\n' ' ' | sed 's/ \$//'")"
-record "obs-core-b.url_files" "site-b-alive.url" "$(on obs-core-b "ls /etc/cloud-ref/deadman | tr '\n' ' ' | sed 's/ \$//'")"
+record "obs-core-b.url_files" "paging.url site-b-alive.url" "$(on obs-core-b "ls /etc/cloud-ref/deadman | tr '\n' ' ' | sed 's/ \$//'")"
 record "alloy-gw-a.heartbeat_ok" yes "$(on alloy-gw-a "systemctl is-active -q cloud-ref-deadman.timer && [ \$(journalctl -q -t cloud-ref-deadman --since -2min -p warning | wc -l) = 0 ] && [ \$(systemctl show cloud-ref-deadman.service -p ExecMainStatus --value) = 0 ] && echo yes || echo no")"
 record "obs-core-b.forwarder_pings_ok" yes "$(on obs-core-b "j=\$(journalctl -q -t cloud-ref-deadman --since -2min -o cat); echo \"\$j\" | grep -q 'ping site-b-alive ok' && ! echo \"\$j\" | grep -q FAILED && echo yes || echo no")"
 for e in edge-gw-a:deadman_a edge-gw-b:deadman_b; do
@@ -91,7 +91,7 @@ import json, sys, urllib.request
 k = sys.stdin.read().strip()
 r = urllib.request.urlopen(urllib.request.Request("https://healthchecks.io/api/v3/checks/", headers={"X-Api-Key": k}), timeout=15)
 print(" ".join("%s=%s" % (c["name"].replace("cloud-ref-", ""), c["status"]) for c in sorted(json.load(r)["checks"], key=lambda c: c["name"])))' 2>/dev/null)
-record "monitor.all_up" "site-a-alive=up site-a-to-b=up site-b-alive=up" "$st"
+record "monitor.all_up" "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" "$st"
 
 echo "==> Grafana (through the operator tunnel)"
 lab/workstation/grafana.sh --password >/dev/null 2>&1; pbcopy </dev/null

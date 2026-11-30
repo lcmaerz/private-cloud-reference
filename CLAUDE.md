@@ -325,6 +325,9 @@ have no order and start after the kit, about 45 s later than before (operator OK
   secret ntfy.sh topic (Keychain `cloud-ref-ntfy / topic`, `lab/workstation/ntfy-topic.sh
   --copy` to subscribe), root 0600 on obs-core-b, systemd credential for the sink; egress pinned
   to ntfy.sh's IPs (`ntfy_ips` in `playbooks/vars/deadman.yml` = `tofu/obs.tf`); 503 → AM retries.
+  Paging health (card paging-health): `cloud-ref-paging-probe` on obs-core-b (every minute: ntfy
+  health over the pinned IPs, hourly priority-1 round trip, the sink's last delivery) pings the
+  4th Healthchecks check `cloud-ref-paging`, which pages by email only (ntfy can't report itself).
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
@@ -516,6 +519,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/obs.yml` (obs-metrics) + `templates/prometheus*.j2`, `grafana/`, `deadman-*.j2`, `files/grafana/` | Prometheus + rules (Watchdog, `SiteATelemetryStale`), Alertmanager dead-man route, Nginx remote-write location, Grafana (loopback, provisioned data sources per OrgID + overview dashboard), dead-man forwarder (B) and heartbeat timer (A, 15 s). `-e metrics_queue_test=true` = V-04's test-scoped 200-sample queue. |
 | `lab/verify/metrics-check.sh` | Listeners loopback-only, remote write only with the metrics cert (no reads, other certs 403), series and gateway labels, delivery fresh, pinned egress (monitor yes, anything else no), ping URL files, heartbeats, monitor all up, Grafana login/anonymous/sign-up/data sources/dashboard via the tunnel. |
 | `lab/verify/alert-paging-check.sh` | 22 checks: topic custody (root 0600, = Keychain, not in unit/argv/journal), dynamic-user sink, pin, synthetic alert pages FIRING with paging fields only (leak markers stay out), resolved at low priority, real canary on tenant B pages both canaries, no delivery failures, edge counter. |
+| `lab/verify/paging-health-check.sh` | 19 checks: probe URL custody and timer, forced round trip readable on the topic, four checks up; ntfy path cut on edge-gw-b: `cloud-ref-paging` down < 150 s while the dead-man checks stay up, real delivery fails and is retried late, probe names the reason; heal: check up again, sink state recovered. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |

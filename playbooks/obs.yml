@@ -166,6 +166,63 @@
       no_log: true
       when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a site-b-alive >/dev/null 2>&1 && echo yes || echo no') == 'yes'
 
+    - name: Dead-man ping URL for the paging check (from the workstation Keychain)
+      ansible.builtin.copy:
+        dest: /etc/cloud-ref/deadman/paging.url
+        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a paging -w 2>/dev/null || true') }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a paging >/dev/null 2>&1 && echo yes || echo no') == 'yes'
+
+    - name: Paging probe (card paging-health)
+      ansible.builtin.template:
+        src: paging-probe.py.j2
+        dest: /usr/local/sbin/cloud-ref-paging-probe
+        mode: "0750"
+
+    - name: Paging probe units (every minute)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: cloud-ref-paging-probe.service
+          content: |
+            # Managed by obs.yml (card paging-health)
+            [Unit]
+            Description=cloud-ref: is the paging channel (ntfy) alive? -> dead-man check cloud-ref-paging
+            ConditionPathExists=/etc/cloud-ref/deadman/paging.url
+            ConditionPathExists=/etc/cloud-ref/ntfy/topic
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/cloud-ref-paging-probe
+            SyslogIdentifier=cloud-ref-paging-probe
+            StateDirectory=cloud-ref-paging-probe
+            StateDirectoryMode=0700
+        - name: cloud-ref-paging-probe.timer
+          content: |
+            # Managed by obs.yml (card paging-health)
+            [Unit]
+            Description=cloud-ref: paging probe every minute
+            [Timer]
+            OnBootSec=90
+            OnUnitActiveSec=60
+            AccuracySec=1
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: probeunits
+
+    - name: Paging probe timer running
+      ansible.builtin.systemd_service:
+        name: cloud-ref-paging-probe.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ probeunits.changed }}"
+
     - name: Dead-man forwarder (Alertmanager Watchdog -> ping)
       ansible.builtin.template:
         src: deadman-forwarder.py.j2
@@ -279,6 +336,8 @@
           DynamicUser=yes
           # The topic reaches the dynamic user only as a credential (root-only file on disk).
           LoadCredential=topic:/etc/cloud-ref/ntfy/topic
+          # Delivery state for the paging probe (paging-health).
+          StateDirectory=cloud-ref-pager-sink
           Restart=always
           [Install]
           WantedBy=multi-user.target

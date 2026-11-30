@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -I
+# Managed by obs.yml (card paging-health). obs-core-b, every minute (cloud-ref-paging-probe.timer):
+# is the paging channel alive? Pings the dead-man check cloud-ref-paging, which pages the
+# operator by email (not ntfy: a dead ntfy cannot report itself). /fail, with the reason in the
+# journal, when
+#  - ntfy's health endpoint does not answer healthy over the pinned addresses (outage, address
+#    change, egress cut), or
+#  - the hourly round trip failed: one priority-1 message (silent on the phone, tagged "probe")
+#    published to the topic and read back by its ID (catches a refused publish: rate limit, ban),
+#    or none succeeded for 2 hours, or
+#  - the pager sink's last real delivery failed and none succeeded since.
+#   cloud-ref-paging-probe [--round-trip]     --round-trip: do the round trip now
+import json, os, re, subprocess, sys, time
+
+NTFY_HOST = "{{ ntfy_host }}"
+NTFY_IPS = "{{ ntfy_ips | join(',') }}"
+TOPIC_FILE = "/etc/cloud-ref/ntfy/topic"
+SINK_STATE = "/var/lib/cloud-ref-pager-sink/delivery.json"
+STATE = "/var/lib/cloud-ref-paging-probe/state.json"
+RT_EVERY, RT_RETRY, RT_MAX_AGE = 3600, 300, 7200
+
+
+def curl(cfg, out=False):
+    r = subprocess.run(["curl", "-fsS", "-m", "15", "--proto", "=https",
+                        "--resolve", "%s:443:%s" % (NTFY_HOST, NTFY_IPS), "-K", "-"] + ([] if out else ["-o", "/dev/null"]),
+                       input=cfg, capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def load(p):
+    try:
+        return json.load(open(p))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def round_trip(topic):
+    now = int(time.time())
+    rc, body = curl("\n".join([
+        'url = "https://%s/%s"' % (NTFY_HOST, topic),
+        'header = "Title: cloud-ref paging probe"',
+        'header = "Priority: 1"',
+        'header = "Tags: probe"',
+        'data = "probe %d (hourly round trip, no action needed)"' % now]) + "\n", out=True)
+    if rc != 0:
+        return "publish refused (curl %d)" % rc
+    try:
+        mid = json.loads(body)["id"]
+    except (ValueError, KeyError):
+        return "publish gave no message id"
+    time.sleep(2)
+    rc, body = curl('url = "https://%s/%s/json?poll=1&since=%d"\n' % (NTFY_HOST, topic, now - 30), out=True)
+    if rc != 0:
+        return "read-back refused (curl %d)" % rc
+    for l in body.splitlines():
+        try:
+            if json.loads(l).get("id") == mid:
+                return ""
+        except ValueError:
+            pass
+    return "published message %s not read back" % mid
+
+
+def main():
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    reasons = []
+    topic = open(TOPIC_FILE).read().strip()
+    if not re.fullmatch(r"cloud-ref-[a-z0-9]{32}", topic):
+        reasons.append("no valid topic")
+    rc, body = curl('url = "https://%s/v1/health"\n' % NTFY_HOST, out=True)
+    try:
+        healthy = rc == 0 and json.loads(body).get("healthy") is True
+    except ValueError:
+        healthy = False
+    if not healthy:
+        reasons.append("health endpoint not healthy (curl %d)" % rc)
+
+    st, now = load(STATE), int(time.time())
+    due = now - st.get("rt_attempt", 0) >= (RT_RETRY if st.get("rt_error") else RT_EVERY)
+    if not reasons and (due or "--round-trip" in sys.argv):
+        st["rt_attempt"] = now
+        err = round_trip(topic)
+        st["rt_error"] = err
+        if not err:
+            st["rt_ok"] = now
+        save(st)
+        print("round trip %s" % ("ok" if not err else "FAILED: " + err), flush=True)
+    if st.get("rt_error"):
+        reasons.append("round trip: " + st["rt_error"])
+    elif now - st.get("rt_ok", now) > RT_MAX_AGE:
+        reasons.append("no successful round trip for %d s" % (now - st["rt_ok"]))
+
+    sink = load(SINK_STATE)
+    if sink.get("last_fail", 0) > sink.get("last_ok", 0):
+        reasons.append("pager sink's last delivery failed (%d s ago)" % (now - sink["last_fail"]))
+
+    if reasons:
+        print("paging channel FAILED: " + "; ".join(reasons), flush=True)
+    r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "paging"] + (["fail"] if reasons else []),
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("ping cloud-ref-paging failed: %s" % r.stderr.strip()[:200], flush=True)
+    return 1 if reasons else 0
+
+
+sys.exit(main())

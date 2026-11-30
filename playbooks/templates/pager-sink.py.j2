@@ -15,6 +15,21 @@ SAFE = re.compile(r"[^A-Za-z0-9_.:/ -]")
 NTFY_HOST = "{{ ntfy_host }}"
 NTFY_IPS = "{{ ntfy_ips | join(',') }}"
 sent = {}  # (fingerprint, status, startsAt) -> time delivered to ntfy
+STATE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/cloud-ref-pager-sink"), "delivery.json")
+
+
+def record(ok):
+    # Last delivery success/failure for the paging probe (card paging-health): an unrecovered
+    # failure (last_fail newer than last_ok) fails the cloud-ref-paging dead-man check.
+    try:
+        st = json.load(open(STATE))
+    except (OSError, ValueError):
+        st = {}
+    st["last_ok" if ok else "last_fail"] = int(time.time())
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
 
 
 def topic():
@@ -75,7 +90,9 @@ class H(BaseHTTPRequestHandler):
             if key in sent:
                 continue
             print("page " + json.dumps(rec, sort_keys=True), flush=True)
-            if ntfy(rec):
+            delivered = ntfy(rec)
+            record(delivered)
+            if delivered:
                 sent[key] = now
                 print("ntfy delivered %s %s" % (rec["alertname"], rec["status"]), flush=True)
             else:
