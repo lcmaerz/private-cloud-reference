@@ -723,9 +723,11 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 **Lab findings (hostplane-metrics, 2026-11-30):**
 - RFC F-55: Debian auto-started the node exporter on `[::]:9100` (tailscale0 open) before the stage
   bound it; stopped within minutes, installs now block starts (`policy-rc.d`).
-- **pve-site-a's `/boot` is full** (451 MB, three kernels; running 7.0.14-19): `initramfs-tools`
-  can't rebuild the 7.0.14-30 initramfs, so dpkg stays half-configured and any apt install on that
-  host ends with an error. Operator's host maintenance (e.g. remove the 6.8.12-18 kernel), not kit.
+- pve-site-a's `/boot` (separate 451 MB ext4, legacy BIOS + GRUB) was full with three kernels:
+  the 7.0.14-30 initramfs could not be rebuilt and dpkg stayed half-configured. Resolved
+  2026-11-30 (operator's OK): purged proxmox-kernel-6.8.12-18 and old pve-kernel-5.x configs;
+  135 MB free, 7.0.14-30 initramfs rebuilt (same boot modules as 7.0.14-19), GRUB defaults to
+  7.0.14-30 with 7.0.14-19 as fallback; not rebooted. Two kernels fit; a third needs a purge first.
 - RFC F-56: tenant-b's running auditd had lost `log_group = alloy`: each rotation made a root-only
   audit.log (Alloy: permission denied) until the next `obs.yml`; ~15 min of tenant B audit events
   missed the pipeline. `obs.yml` now HUPs auditd when the active log lacks the group.
