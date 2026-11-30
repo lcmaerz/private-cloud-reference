@@ -43,9 +43,9 @@ pq() { # PromQL instant query on obs-core-b -> "labels value" lines
   on obs-core-b "curl -fsG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=$1' | python3 -c 'import json,sys; [print(\",\".join(\"%s=%s\" % kv for kv in sorted(r[\"metric\"].items())), r[\"value\"][1]) for r in json.load(sys.stdin)[\"data\"][\"result\"]]'"
 }
 
-platform="edge-gw-a ca-a repo-sync-a repo-serve-a edge-gw-b ca-b obs-core-b"
+platform="edge-gw-a ca-a repo-sync-a repo-serve-a dmz-proxy-a edge-gw-b ca-b obs-core-b"
 site_of() { case "$1" in *-a) echo a ;; *) echo b ;; esac; }
-role_of() { case "$1" in edge-gw-*) echo edge_gw ;; ca-*) echo ca ;; repo-sync-*) echo repo_sync ;; repo-serve-*) echo repo_serve ;; obs-core-*) echo obs_core ;; esac; }
+role_of() { case "$1" in edge-gw-*) echo edge_gw ;; ca-*) echo ca ;; repo-sync-*) echo repo_sync ;; repo-serve-*) echo repo_serve ;; obs-core-*) echo obs_core ;; dmz-proxy-*) echo dmz_proxy ;; esac; }
 
 echo "==> Every kit host delivers"
 for h in $platform; do

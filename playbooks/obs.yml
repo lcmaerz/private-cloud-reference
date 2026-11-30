@@ -989,7 +989,7 @@
   # forward-gate state) pushed to the site's collector with the host's alloy certificate.
   # Alloy comes from the mirror (repo.yml gives the hosts outside the mirror its grafana repo
   # only). No listener; limits as for tenant agents.
-  hosts: role_edge_gw:role_ca:role_repo_sync:role_repo_serve
+  hosts: role_edge_gw:role_ca:role_repo_sync:role_repo_serve:role_dmz_proxy
   become: true
   gather_facts: false
   vars_files:

@@ -15,3 +15,4 @@ lab/workstation/keys/
 lab/workstation/pki/
 lab/workstation/repo/
 lab/workstation/ntfy/
+lab/workstation/ingress/

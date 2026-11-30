@@ -1,0 +1,221 @@
+# ingress.yml: public HTTPS ingress on Site A (card dmz-ingress, S-03, v0.2).
+#
+#   ansible-playbook playbooks/ingress.yml --tags csr   keys + CSRs only (fetched for the ACME client)
+#   ansible-playbook playbooks/ingress.yml              deploy (certificates must be in place)
+#   lab/workstation/ingress-certs.sh                    both, with issuance/renewal in between
+#
+# Keys are generated where they are used and never leave the host: tenant-a-app-01 holds
+# app-a's (C3: TLS ends on the tenant VM, the proxy passes it through), dmz-proxy-a holds
+# app-b's (C2: TLS ends on the proxy). Only CSRs travel to the workstation, which obtains the
+# certificates from Let's Encrypt with DNS-01 at deSEC (ingress-certs.sh) and drops them in
+# lab/workstation/ingress/certs/ (gitignored). Public names: app-a/app-b under INGRESS_DOMAIN
+# (.env, NG-04).
+- name: Ingress settings
+  hosts: role_dmz_proxy:role_app
+  gather_facts: false
+  vars:
+    ingress_domain: "{{ lookup('ansible.builtin.pipe', \"sed -n 's/^INGRESS_DOMAIN=//p' \" ~ playbook_dir ~ \"/../.env\") | trim }}"
+  tasks:
+    - name: Names and paths
+      ansible.builtin.set_fact:
+        ingress_names: { a: "app-a.{{ ingress_domain }}", b: "app-b.{{ ingress_domain }}" }
+        ingress_local: "{{ playbook_dir }}/../lab/workstation/ingress"
+        ingress_tenant_a: 10.90.110.21
+        ingress_tenant_a_port: 8443
+        ingress_tenant_b: 10.90.120.21
+        ingress_tenant_b_port: 8008
+        ingress_proxy: 10.90.102.10
+        # Which public name terminates on this host (none for tenant B: plain HTTP behind the proxy).
+        ingress_cert: >-
+          {{ 'app-b' if cloud_ref.role == 'dmz_proxy' else ('app-a' if cloud_ref.tenant == 'a' else '') }}
+      tags: [always]
+    - name: INGRESS_DOMAIN is set
+      ansible.builtin.assert:
+        that: ingress_domain | length > 0 and '<' not in ingress_domain
+        fail_msg: set INGRESS_DOMAIN in .env
+      run_once: true
+      tags: [always]
+
+- name: Keys and CSRs (generated on the host, only the CSR leaves it)
+  hosts: role_dmz_proxy:role_app
+  become: true
+  gather_facts: false
+  tags: [csr]
+  tasks:
+    - name: Key and CSR
+      when: ingress_cert | length > 0
+      ansible.builtin.shell: |
+        set -eu
+        n={{ ingress_cert }}; name={{ ingress_names[ingress_cert[-1]] }}
+        k=/etc/pki/tls/private/cloud-ref-ingress-$n.key; r=/etc/pki/tls/cloud-ref-ingress-$n.csr; c=0
+        if [ ! -s "$k" ]; then
+          (umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$k.new")
+          mv -f "$k.new" "$k"; c=1
+        fi
+        chmod 0600 "$k"; chown root:root "$k"; restorecon "$k" 2>/dev/null || true
+        # A CSR for this name and this key, else a new one.
+        if [ ! -s "$r" ] || [ "$(openssl req -in "$r" -noout -pubkey)" != "$(openssl pkey -in "$k" -pubout)" ] \
+           || ! openssl req -in "$r" -noout -text | grep -q "DNS:$name\$"; then
+          openssl req -new -key "$k" -subj "/CN=$name" -addext "subjectAltName=DNS:$name" -out "$r"; c=1
+        fi
+        chmod 0644 "$r"
+        echo $c
+      register: csr
+      changed_when: csr.stdout | trim == '1'
+    - name: CSR to the workstation
+      when: ingress_cert | length > 0
+      ansible.builtin.fetch:
+        src: "/etc/pki/tls/cloud-ref-ingress-{{ ingress_cert }}.csr"
+        dest: "{{ ingress_local }}/csr/{{ ingress_cert }}.csr"
+        flat: true
+
+- name: Tenant endpoints
+  hosts: role_app
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Certificate on the workstation (tenant A)
+      when: ingress_cert | length > 0
+      delegate_to: localhost
+      become: false
+      ansible.builtin.stat:
+        path: "{{ ingress_local }}/certs/{{ ingress_cert }}.crt"
+      register: lcert
+      failed_when: not lcert.stat.exists
+    - name: nginx (from the mirror)
+      ansible.builtin.dnf:
+        name: nginx
+        state: present
+    - name: Certificate (full chain)
+      when: ingress_cert | length > 0
+      ansible.builtin.copy:
+        src: "{{ ingress_local }}/certs/{{ ingress_cert }}.crt"
+        dest: "/etc/pki/tls/certs/cloud-ref-ingress-{{ ingress_cert }}.crt"
+        mode: "0644"
+      notify: Reload nginx
+    - name: Certificate matches the key generated here
+      when: ingress_cert | length > 0
+      ansible.builtin.shell: |
+        [ "$(openssl x509 -in /etc/pki/tls/certs/cloud-ref-ingress-{{ ingress_cert }}.crt -noout -pubkey)" = \
+          "$(openssl pkey -in /etc/pki/tls/private/cloud-ref-ingress-{{ ingress_cert }}.key -pubout)" ]
+      changed_when: false
+    - name: nginx.conf (no default server; only the ingress endpoint)
+      ansible.builtin.copy:
+        dest: /etc/nginx/nginx.conf
+        mode: "0644"
+        content: |
+          # Managed by ingress.yml (card dmz-ingress)
+          user nginx;
+          worker_processes 1;
+          error_log /var/log/nginx/error.log notice;
+          pid /run/nginx.pid;
+          include /usr/share/nginx/modules/*.conf;
+          events { worker_connections 256; }
+          http {
+            # $remote_addr is the internet client (PROXY protocol / X-Forwarded-For from dmz-proxy-a).
+            log_format ingress '$remote_addr [$time_iso8601] "$request" $status $body_bytes_sent';
+            access_log /var/log/nginx/access.log ingress;
+            server_tokens off;
+            default_type text/plain;
+            include /etc/nginx/conf.d/*.conf;
+          }
+      notify: Reload nginx
+    - name: Ingress endpoint
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/cloud-ref-ingress.conf
+        mode: "0644"
+        content: |
+          # Managed by ingress.yml (card dmz-ingress)
+          {% if cloud_ref.tenant == 'a' %}
+          # C3: TLS ends here; dmz-proxy-a only passes the bytes through (PROXY protocol v2).
+          server {
+            listen {{ ingress_tenant_a }}:{{ ingress_tenant_a_port }} ssl proxy_protocol;
+            server_name {{ ingress_names.a }};
+            ssl_certificate /etc/pki/tls/certs/cloud-ref-ingress-app-a.crt;
+            ssl_certificate_key /etc/pki/tls/private/cloud-ref-ingress-app-a.key;
+            ssl_protocols TLSv1.2 TLSv1.3;
+            ssl_session_tickets off;
+            set_real_ip_from {{ ingress_proxy }};
+            real_ip_header proxy_protocol;
+            add_header Strict-Transport-Security "max-age=31536000" always;
+            location / { return 200 "{{ inventory_hostname }}: TLS ends on the tenant\n"; }
+          }
+          {% else %}
+          # C2: TLS ended on dmz-proxy-a; plain HTTP from the proxy only (hypervisor firewall).
+          server {
+            listen {{ ingress_tenant_b }}:{{ ingress_tenant_b_port }};
+            server_name {{ ingress_names.b }};
+            set_real_ip_from {{ ingress_proxy }};
+            real_ip_header X-Forwarded-For;
+            location / { return 200 "{{ inventory_hostname }}: TLS ended at dmz-proxy-a\n"; }
+          }
+          {% endif %}
+      notify: Reload nginx
+    - name: Config valid
+      ansible.builtin.command: nginx -t
+      changed_when: false
+    - name: nginx running
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
+
+- name: DMZ proxy
+  hosts: role_dmz_proxy
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Certificate on the workstation (app-b)
+      delegate_to: localhost
+      become: false
+      ansible.builtin.stat:
+        path: "{{ ingress_local }}/certs/app-b.crt"
+      register: lcert
+      failed_when: not lcert.stat.exists
+    - name: HAProxy (from the mirror)
+      ansible.builtin.dnf:
+        name: haproxy
+        state: present
+    - name: SELinux lets HAProxy reach the tenant ports
+      ansible.posix.seboolean:
+        name: haproxy_connect_any
+        state: true
+        persistent: true
+    - name: Certificate (full chain)
+      ansible.builtin.copy:
+        src: "{{ ingress_local }}/certs/app-b.crt"
+        dest: /etc/pki/tls/certs/cloud-ref-ingress-app-b.crt
+        mode: "0644"
+    - name: Key + chain for HAProxy (root 0600), only if the certificate matches the key
+      ansible.builtin.shell: |
+        set -eu
+        k=/etc/pki/tls/private/cloud-ref-ingress-app-b.key; c=/etc/pki/tls/certs/cloud-ref-ingress-app-b.crt
+        p=/etc/pki/tls/private/cloud-ref-ingress-app-b.pem
+        [ "$(openssl x509 -in "$c" -noout -pubkey)" = "$(openssl pkey -in "$k" -pubout)" ] || { echo "certificate does not match the key" >&2; exit 1; }
+        (umask 077; cat "$k" "$c" > "$p.new")
+        if cmp -s "$p.new" "$p"; then rm -f "$p.new"; echo 0; else mv -f "$p.new" "$p"; restorecon "$p" 2>/dev/null || true; echo 1; fi
+      register: pem
+      changed_when: pem.stdout | trim == '1'
+      notify: Reload haproxy
+    - name: haproxy.cfg
+      ansible.builtin.template:
+        src: haproxy-dmz.cfg.j2
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: haproxy -c -f %s
+      notify: Reload haproxy
+    - name: HAProxy running
+      ansible.builtin.systemd:
+        name: haproxy
+        enabled: true
+        state: started
+  handlers:
+    - name: Reload haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded

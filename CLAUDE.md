@@ -113,7 +113,7 @@ VLAN IDs ≤ 251 (`252` vmbr91, `253` wg-oob, `254` wg0).
 | VLAN / CIDR | Site | Hosts |
 | --- | --- | --- |
 | 101 `10.90.101.0/24` | A | `.1` edge-gw-a, `.10` alloy-gw-a, `.11` repo-serve-a, `.12` ca-a, `.13` repo-sync-a |
-| 102 `10.90.102.0/24` | A | DMZ ingress (v0.2) |
+| 102 `10.90.102.0/24` | A | DMZ ingress: `.10` dmz-proxy-a |
 | 110 `10.90.110.0/24` | A | Tenant A (C3): `.21` tenant-a-app-01, `.250` probe-a-110 |
 | 120 `10.90.120.0/24` | A | Tenant B (C2): `.21` tenant-b-app-01 |
 | 201 `10.90.201.0/24` | B | `.1` edge-gw-b, `.10` obs-core-b, `.12` ca-b |
@@ -263,6 +263,7 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 | ca-a | A | 101 | step-ca intermediate A |
 | tenant-a-app-01 | A | 110 | Tenant A (C3), Alloy agent, auditd + yara canary |
 | tenant-b-app-01 | A | 120 | 8122 `.21`: Tenant B (C2), Alloy agent, auditd + yara; own token/pool |
+| dmz-proxy-a | A | 102 | 8102 `.10`: HAProxy, public HTTPS by SNI (C3 passthrough, C2 termination), no WAN |
 | probe-a-110 | A | 110, `firewall=0` | permanent, **powered off** (`started=false`, `on_boot=false`); started only for drills |
 | edge-gw-b | B | vmbr0 + vmbr90 trunk | as edge-gw-a |
 | obs-core-b | B | 201 only | 8210 `.10`: Nginx mTLS write-only proxy, Loki/Prometheus on loopback, Grafana, Alertmanager |
@@ -417,9 +418,23 @@ patches from upstream like edge-gw-a. Snapshot now: `repo.yml -e sync=true`.
   No Grafana apt repo on hypervisors.
 - ISO A.8.15 claim is scoped to tamper resistance against compromised guests/gateways.
 
-### Ingress (v0.2)
+### Ingress (v0.2; Site A built 2026-11-30, card dmz-ingress)
 DMZ VLANs 102/202 with a reverse proxy; C3 tenants use **SNI passthrough** (TLS terminates on the
 tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chain register.
+As built (Site A): edge-gw-a DNATs WAN `tcp/443` to dmz-proxy-a (`wan_to_dmz`); the WAN NIC's
+hypervisor rule exists only with `SITE_A_INGRESS_OPEN=1` in `.env` (open since 2026-11-30, operator OK;
+close = 0 + `tofu/run.sh apply -var power_on=true`). HAProxy (`playbooks/ingress.yml`,
+`templates/haproxy-dmz.cfg.j2`): `app-a.<INGRESS_DOMAIN>` → TLS passthrough + PROXY v2 to tenant A
+`:8443` (nginx, key generated there); `app-b.<INGRESS_DOMAIN>` → TLS ends on the proxy (own key) → HTTP +
+X-Forwarded-For to tenant B `:8008`; unknown/no SNI closed; 50 conn/10 s, 20 concurrent per source.
+Names and zone only in `.env` (`INGRESS_DOMAIN`, `INGRESS_ZONE`). Certificates: Let's Encrypt via
+DNS-01 at deSEC from CSRs (`lab/workstation/ingress-certs.sh`; lego, ACME account in
+`~/Library/Application Support/cloud-ref/acme`, no contact address; token Keychain `cloud-ref-desec /
+token` via `desec-token.sh`, policy-scoped to the two A records + their `_acme-challenge` TXT);
+daily LaunchAgent `cloud-ref.ingress-renew` 03:15 (installed by `install-schedule.sh`) renews below
+30 days; textfile metric `cloud_ref_ingress_cert_expiry_timestamp_seconds`, alerts
+`IngressCertExpiring` (< 21 d) / `IngressCertExpired`. Drill V-09 `lab/verify/ingress-check.sh` (42
+checks) runs daily in the evidence runner.
 
 ---
 
@@ -555,6 +570,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/workstation/promote.sh`, `playbooks/files/repo/cloud-ref-promotion-verify`, `lab/verify/promotion-check.sh` | Four-eyes promotion: request (snapshot + manifest hash) signed by two approvers; verified on repo-sync-a before promoting and on repo-serve-a before accepting a tree. Drill (15 checks): five bad promotions refused, an unapproved push by repo-sync-a root refused, ca-b a full mirror client. |
 | `lab/verify/v08-check.sh` | V-08 (18 checks): marker + fresh backup on Site A, temporary restore storage on Site B with Site A's key from the Keychain escrow, restore to 8230 on `vnetadr` link down, marker sha256 from the restored disk (ro loop mount) before boot, agent answers, RTO < 15 min, Site B's own key refused, everything temporary removed. |
 | `lab/evidence/run.sh`, `suites.conf`, `accepted.conf`, `install-schedule.sh` | Scheduled evidence runner (DORA Art. 25): LaunchAgents daily 04:30 / weekly Sunday 05:30 on the workstation (agent + Keychain keys loaded, wg-oob preflight), per-suite logs + evidence JSON, accepted failures (F-18 only), signed bundle (`~/.ssh/cloud-ref-evidence`) archived on audit-sink-b (`/var/lib/cloud-ref/evidence`, hash-chained manifest), ntfy page on failure, Healthchecks check `cloud-ref-evidence` (success or /fail). Log: `~/Library/Logs/cloud-ref-evidence.log`. |
+| `tofu/dmz.tf`, `playbooks/ingress.yml`, `lab/workstation/{desec-token,ingress-certs}.sh`, `lab/verify/ingress-check.sh` | DMZ ingress (Site A): proxy VM + firewall, edge DNAT/flows in `vars/site-a.yml` (`edge_ingress`), keys/CSRs on the hosts, ACME on the workstation, deploy, renewal, V-09 drill (see Ingress). |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -690,6 +706,17 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `ssh-add --apple-load-keychain`. Drills that compare Healthchecks states ignore `cloud-ref-evidence`.
 - PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
   come with `pbs-keys`.
+
+**Lab findings (dmz-ingress, 2026-11-30):**
+- RFC F-61: `repo.yml -e sync=true` on a promotion day rebuilt the snapshot dir prod pointed at
+  (content + approval gone); repo-serve-a refused the push, clients kept the approved tree. The sync
+  now refuses to replace prod's snapshot; re-approve with `promote.sh staging` when needed.
+- The proxy's own hypervisor firewall (output DROP) stops its WAN attempts before edge-gw-a, so the
+  gateway's `vlan102_to_wan` counter cannot rise from it; the drill asserts the counter unchanged and
+  the drop rule loaded (no firewall-less probe on VLAN 102).
+- lego 5.8 (Homebrew) with `--csr`, `--account-id` (no email), `--dns.resolvers 9.9.9.9:53`; issued
+  in under a minute each. haproxy 3.0 is in AppStream; `haproxy_connect_any` set; the C2 TLS frontend
+  sits on an abstract socket (no extra port). Prometheus 3 rules group `ingress`.
 
 **Lab findings (repo-split, 2026-11-29):**
 - RFC F-41 (AlmaLinux mirrorlist hands out HTTP mirrors; `?protocol=https`), F-42 (Smallstep

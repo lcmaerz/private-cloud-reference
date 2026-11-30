@@ -270,7 +270,7 @@
   # certificate per tenant write pipeline (sec-/app-tenant-<t>.alloy-gw-a.msp.internal, each
   # of which obs-core-b's Nginx maps to one Loki OrgID) and metrics.alloy-gw-a.msp.internal
   # (Prometheus remote write). obs-core-b's Nginx uses its host certificate.
-  hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core:role_repo_sync:role_repo_serve
+  hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core:role_repo_sync:role_repo_serve:role_dmz_proxy
   become: true
   gather_facts: false
   vars:

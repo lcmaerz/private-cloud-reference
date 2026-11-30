@@ -1,0 +1,57 @@
+# Managed by ingress.yml (card dmz-ingress). Public HTTPS for Site A, routed by SNI:
+#  - {{ ingress_names.a }}: C3, TLS passthrough to tenant-a-app-01 (its key never leaves it),
+#    PROXY protocol v2 carries the client address;
+#  - {{ ingress_names.b }}: C2, TLS ends here (own key), plain HTTP to tenant-b-app-01 with
+#    X-Forwarded-For.
+# Anything else (unknown or missing SNI, not TLS) is closed without a certificate.
+global
+    log /dev/log local0 info
+    chroot /var/lib/haproxy
+    user haproxy
+    group haproxy
+    maxconn 2000
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+    ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305
+
+defaults
+    log global
+    option dontlog-normal
+    timeout connect 5s
+    timeout client 30s
+    timeout server 30s
+
+frontend public
+    bind {{ cloud_ref.address }}:443
+    mode tcp
+    option tcplog
+    # Per source: at most 50 new connections per 10 s and 20 at once.
+    stick-table type ip size 100k expire 60s store conn_rate(10s),conn_cur
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_rate gt 50 } || { sc0_conn_cur gt 20 }
+    tcp-request inspect-delay 5s
+    tcp-request content reject unless { req.ssl_hello_type 1 }
+    tcp-request content reject unless { req.ssl_sni -m found }
+    use_backend tenant_a_passthrough if { req.ssl_sni -i {{ ingress_names.a }} }
+    use_backend tenant_b_terminate if { req.ssl_sni -i {{ ingress_names.b }} }
+    tcp-request content reject unless { req.ssl_sni -i {{ ingress_names.a }} } || { req.ssl_sni -i {{ ingress_names.b }} }
+
+backend tenant_a_passthrough
+    mode tcp
+    server tenant-a-app-01 {{ ingress_tenant_a }}:{{ ingress_tenant_a_port }} send-proxy-v2
+
+backend tenant_b_terminate
+    mode tcp
+    server local abns@cloud-ref-b-tls send-proxy-v2
+
+frontend tenant_b_tls
+    bind abns@cloud-ref-b-tls accept-proxy ssl crt /etc/pki/tls/private/cloud-ref-ingress-app-b.pem alpn h2,http/1.1
+    mode http
+    option httplog
+    option forwardfor
+    http-request set-header X-Forwarded-Proto https
+    http-response set-header Strict-Transport-Security "max-age=31536000"
+    default_backend tenant_b_http
+
+backend tenant_b_http
+    mode http
+    server tenant-b-app-01 {{ ingress_tenant_b }}:{{ ingress_tenant_b_port }}

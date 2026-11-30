@@ -147,7 +147,7 @@
   gather_facts: false
   vars:
     serve_ip: "{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}"
-    repo_extra_packages: [nginx, tar, gnupg2, audit, alloy, loki, yara, alertmanager, prometheus, grafana]
+    repo_extra_packages: [nginx, tar, gnupg2, audit, alloy, loki, yara, alertmanager, prometheus, grafana, haproxy]
     # Upstream signing keys (fingerprints pinned; checked 2026-11-29). key_id = last 16 hex.
     upstream_keys:
       - { repo: almalinux, file: RPM-GPG-KEY-AlmaLinux-10, fpr: EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572 }
@@ -327,7 +327,13 @@
           sign() { rm -f "$1/repodata/repomd.xml.asc"; gpg --batch --quiet --armor --detach-sign -o "$1/repodata/repomd.xml.asc" "$1/repodata/repomd.xml"; }
           case "${1:-}" in
             sync)
-              d=$(date -u +%F); t=$S/$d.tmp; rm -rf "$t"; mkdir -p "$t/pool" "$t/extras/Packages"
+              d=$(date -u +%F); t=$S/$d.tmp
+              # Never rewrite the snapshot prod points at (F-61: a second sync on the promotion
+              # day replaced prod's content and its approval; repo-serve-a refused the push).
+              if [ "$(readlink "$R/prod" 2>/dev/null)" = "snapshots/$d" ]; then
+                echo "prod points at today's snapshot $d: not replaced (next snapshot tomorrow)" >&2; exit 1
+              fi
+              rm -rf "$t"; mkdir -p "$t/pool" "$t/extras/Packages"
               for r in $SIGNED; do mkdir -p "$t/$r/Packages"; done
               prev=$(ls -1d $S/????-??-?? 2>/dev/null | tail -1 || true)
               # Start from the previous snapshot (hard links), then fetch what is new.

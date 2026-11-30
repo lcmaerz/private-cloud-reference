@@ -25,6 +25,17 @@ t=$(mktemp "$d/.metrics.XXXXXX")
 {%   endfor %}
   echo "cloud_ref_log_source_readable{source=\"journal\"} $(runuser -u alloy -- journalctl -q -n 1 -o cat >/dev/null 2>&1 && echo 1 || echo 0)"
 {% endif %}
+{% if cloud_ref.role in ['dmz_proxy', 'app'] %}
+  # Public ingress certificates (dmz-ingress; renewed from the workstation by ingress-certs.sh).
+  echo '# HELP cloud_ref_ingress_cert_expiry_timestamp_seconds notAfter of a public ingress certificate.'
+  echo '# TYPE cloud_ref_ingress_cert_expiry_timestamp_seconds gauge'
+  for c in /etc/pki/tls/certs/cloud-ref-ingress-*.crt; do
+    [ -e "$c" ] || continue
+    n=${c##*/cloud-ref-ingress-}; n=${n%.crt}
+    e=$(date -d "$(openssl x509 -in "$c" -noout -enddate | cut -d= -f2)" +%s 2>/dev/null || echo 0)
+    echo "cloud_ref_ingress_cert_expiry_timestamp_seconds{name=\"$n\"} $e"
+  done
+{% endif %}
 {% if cloud_ref.role == 'edge_gw' %}
   echo '# HELP cloud_ref_nft_counter_packets_total Named msp-edge counter, packets.'
   echo '# TYPE cloud_ref_nft_counter_packets_total counter'

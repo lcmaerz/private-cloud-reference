@@ -92,6 +92,6 @@ module "tenant_b_app_01_firewall" {
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (via edge-gw-a)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a: client certificate (via edge-gw-a)" },
     { type = "out", proto = "tcp", dport = tostring(local.sec_ports.b.port), dest = local.alloy_gw_a.ip, comment = "security receiver tenant B on alloy-gw-a" },
-    { type = "out", proto = "tcp", dport = tostring(local.app_ports.b.port), dest = local.alloy_gw_a.ip, comment = "app-log receiver tenant B on alloy-gw-a" },
+    { type = "out", proto = "tcp", dport = tostring(local.app_ports.b.port), dest = local.alloy_gw_a.ip, comment = "app-log receiver tenant B on alloy-gw-a" }, { type = "in", proto = "tcp", dport = tostring(local.dmz.tenant_b_port), source = local.dmz.ip, comment = "public ingress: plain HTTP from dmz-proxy-a (TLS ends at the proxy, C2)" },
   ]
 }

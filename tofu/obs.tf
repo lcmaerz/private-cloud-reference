@@ -96,6 +96,7 @@ module "alloy_gw_a_firewall" {
     [for t, p in local.sec_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "security receiver tenant ${t}: its VLAN only" }],
     [for t, p in local.app_ports : { type = "in", proto = "tcp", dport = tostring(p.port), source = p.net, comment = "app-log receiver tenant ${t}: its VLAN only" }],
     [{ type = "in", proto = "tcp", dport = tostring(local.platform_metrics.a.port), source = local.platform_metrics.a.net, comment = "platform metrics receiver: Site A platform VLAN only" }],
+    [{ type = "in", proto = "tcp", dport = tostring(local.platform_metrics.a.port), source = "10.90.102.10", comment = "platform metrics receiver: dmz-proxy-a" }],
     [
       { type = "in", proto = "tcp", dport = "22", source = local.alloy_gw_a.gw, comment = "SSH via edge-gw-a (Ansible jump)" },
       { type = "out", proto = "tcp", dport = "443", dest = local.obs_core_b.ip, comment = "push to obs-core-b (over wg0)" },

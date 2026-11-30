@@ -17,7 +17,7 @@ table inet msp-edge {
   # Named counters for the drills (Test 2 step 6: the gateway layer must count the drops).
   counter input_drop {}
   counter forward_drop {}
-{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) + (edge_intersite_flows | default([])) + (edge_host_scrapes | default([])) %}
+{% for f in (edge_wan_egress | default([])) + (edge_internal_flows | default([])) + (edge_intersite_flows | default([])) + (edge_host_scrapes | default([])) + (edge_ingress | default([])) %}
   counter {{ f.name }} {}
 {% endfor %}
 {% for v in edge_vlans %}
@@ -62,6 +62,10 @@ table inet msp-edge {
 {% for f in edge_wan_egress | default([]) %}
     iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname $WAN {% if f.dst is defined %}ip daddr { {{ f.dst | join(', ') }} } {% endif %}{{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
 {% endfor %}
+    # Public ingress (dmz-ingress): only DNATed connections to the DMZ proxy, counted.
+{% for f in edge_ingress | default([]) %}
+    iifname $WAN oifname "{{ trunk_if }}.{{ f.vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} ct status dnat counter name "{{ f.name }}" accept
+{% endfor %}
 {% for f in edge_internal_flows | default([]) %}
     iifname "{{ trunk_if }}.{{ f.from_vlan }}" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.to_vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
 {% endfor %}
@@ -89,6 +93,16 @@ table inet msp-edge {
   chain output {
     type filter hook output priority filter; policy accept;
   }
+{% if edge_ingress | default([]) | length > 0 %}
+
+  # Public ingress: the WAN address's port goes to the DMZ proxy; the client address is kept.
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+{% for f in edge_ingress %}
+    iifname $WAN {{ f.proto }} dport {{ f.port }} dnat ip to {{ f.dst }}:{{ f.port }}
+{% endfor %}
+  }
+{% endif %}
 {% if edge_wan_egress | default([]) | length > 0 %}
 
   # The WAN exceptions leave with the gateway's address (its WAN NIC's ipfilter admits no other).

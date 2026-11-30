@@ -81,6 +81,24 @@ groups:
           tenant: '{{ '{{' }} $labels.tenant_id {{ '}}' }}'
         annotations:
           runbook_url: https://runbooks.msp.internal/log-source#{{ '{{' }} $labels.instance {{ '}}' }}
+  - name: ingress
+    rules:
+      # Card dmz-ingress: public certificates are renewed below 30 days left (ingress-certs.sh,
+      # LaunchAgent cloud-ref.ingress-renew); under 21 days means renewal has failed for 9 days.
+      - alert: IngressCertExpiring
+        expr: (cloud_ref_ingress_cert_expiry_timestamp_seconds - time() < 21 * 86400) and (cloud_ref_ingress_cert_expiry_timestamp_seconds > time())
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/ingress-certs#{{ '{{' }} $labels.name {{ '}}' }}
+      - alert: IngressCertExpired
+        expr: cloud_ref_ingress_cert_expiry_timestamp_seconds <= time()
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          runbook_url: https://runbooks.msp.internal/ingress-certs#{{ '{{' }} $labels.name {{ '}}' }}
   - name: tokens
     rules:
       # Card pbs-token-rotation: PVE and PBS kit tokens (textfiles on the PVE hosts and pbs-b).

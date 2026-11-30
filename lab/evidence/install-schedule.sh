@@ -8,7 +8,9 @@
 #  - audit-sink-b: /var/lib/cloud-ref/evidence (root 0750) with the key's public part as the only
 #    allowed signer (the runner never changes it), reached through pve-site-b's host-plane key;
 #  - LaunchAgents cloud-ref.evidence.daily (04:30) and cloud-ref.evidence.weekly (Sunday 05:30):
-#    launchd runs a missed job when the Mac wakes; output in ~/Library/Logs/cloud-ref-evidence.log.
+#    launchd runs a missed job when the Mac wakes; output in ~/Library/Logs/cloud-ref-evidence.log;
+#  - LaunchAgent cloud-ref.ingress-renew (daily 03:15, dmz-ingress): lab/workstation/ingress-certs.sh
+#    renews public certificates below 30 days left; ~/Library/Logs/cloud-ref-ingress.log.
 # Bash 3.2.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,9 +19,9 @@ la="$HOME/Library/LaunchAgents"
 uid=$(id -u)
 
 if [ "${1:-}" = --remove ]; then
-  for c in daily weekly; do
-    launchctl bootout "gui/$uid/cloud-ref.evidence.$c" 2>/dev/null || true
-    rm -f "$la/cloud-ref.evidence.$c.plist"
+  for c in evidence.daily evidence.weekly ingress-renew; do
+    launchctl bootout "gui/$uid/cloud-ref.$c" 2>/dev/null || true
+    rm -f "$la/cloud-ref.$c.plist"
   done
   echo "==> LaunchAgents removed"; exit 0
 fi
@@ -70,4 +72,24 @@ PLIST
   launchctl bootstrap "gui/$uid" "$la/cloud-ref.evidence.$c.plist"
   echo "==> LaunchAgent cloud-ref.evidence.$c loaded"
 done
+cat > "$la/cloud-ref.ingress-renew.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>cloud-ref.ingress-renew</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$repo/lab/workstation/ingress-certs.sh</string></array>
+  <key>WorkingDirectory</key><string>$repo</string>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>15</integer></dict>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/cloud-ref-ingress.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/cloud-ref-ingress.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+PLIST
+plutil -lint -s "$la/cloud-ref.ingress-renew.plist"
+launchctl bootout "gui/$uid/cloud-ref.ingress-renew" 2>/dev/null || true
+launchctl bootstrap "gui/$uid" "$la/cloud-ref.ingress-renew.plist"
+echo "==> LaunchAgent cloud-ref.ingress-renew loaded"
 launchctl print "gui/$uid/cloud-ref.evidence.daily" | grep -E 'state|path =' | head -3

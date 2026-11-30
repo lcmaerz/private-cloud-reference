@@ -10,6 +10,7 @@ locals {
   site_a_vmid_range    = [8100, 8199]
   site_a_vmids = {
     edge_gw_a       = 8101
+    dmz_proxy_a     = 8102
     alloy_gw_a      = 8110
     ca_a            = 8112
     repo_serve_a    = 8111
@@ -169,6 +170,9 @@ module "edge_gw_a_wan_firewall" {
   rules = concat(
     [{ type = "in", proto = "udp", dport = tostring(var.site_a_wg0_port), comment = "wg0 (Plane 2)" }],
     var.edge_day0_ssh ? [{ type = "in", proto = "tcp", dport = "22", source = var.operator_public_ip, comment = "TEMPORARY Day-0 SSH from the operator (edge_day0_ssh)" }] : [],
+    # Public ingress (dmz-ingress): edge-gw-a DNATs tcp/443 to dmz-proxy-a. Closed unless
+    # SITE_A_INGRESS_OPEN=1 in .env: this layer alone keeps the internet off the DMZ.
+    var.site_a_ingress_open ? [{ type = "in", proto = "tcp", dport = "443", comment = "public HTTPS ingress -> dmz-proxy-a (site_a_ingress_open)" }] : [],
   )
 }
 
@@ -261,6 +265,7 @@ module "tenant_a_app_01_firewall" {
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a: client certificate (via edge-gw-a)" },
     { type = "out", proto = "tcp", dport = tostring(local.sec_ports.a.port), dest = local.alloy_gw_a.ip, comment = "security receiver tenant A on alloy-gw-a" },
     { type = "out", proto = "tcp", dport = tostring(local.app_ports.a.port), dest = local.alloy_gw_a.ip, comment = "app-log receiver tenant A on alloy-gw-a" },
+    { type = "in", proto = "tcp", dport = tostring(local.dmz.tenant_a_port), source = local.dmz.ip, comment = "public ingress: TLS passthrough from dmz-proxy-a (TLS ends here)" },
   ]
 }
 

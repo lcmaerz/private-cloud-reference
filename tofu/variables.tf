@@ -75,6 +75,12 @@ variable "site_a_wg0_port" {
   }
 }
 
+variable "site_a_ingress_open" {
+  description = "Admit tcp/443 from the internet on edge-gw-a's WAN NIC (dmz-ingress; SITE_A_INGRESS_OPEN in .env)."
+  type        = bool
+  default     = false
+}
+
 variable "edge_day0_ssh" {
   description = "Temporary Day-0 SSH to edge-gw-a's WAN from operator_public_ip. Off by default: any plan without it closes the path again."
   type        = bool
