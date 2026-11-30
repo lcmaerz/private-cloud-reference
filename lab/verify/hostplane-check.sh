@@ -177,9 +177,15 @@ while [ $i -lt 12 ]; do
 done
 record audit.both_hosts_arrive_on_sink 2 "${m:-0}"
 record audit.sink_files_per_host yes "$(n=$(echo 'ls /var/log/journal/remote/*.journal 2>/dev/null | wc -l' | vsh 10.90.252.21); [ "${n:-0}" -ge 2 ] && echo yes || echo "no (${n:-0})")"
-# Each host: the active system journal is sealed, and every sealed file verifies with that
-# host's offline key from the Keychain (piped in: bash -s reads its script line by line, so
-# `read` takes the key line; journalctl accepts the key only as an argument, on the host).
+# Each host (F-60): the active system journal is sealed (not verified: it is being written);
+# every closed sealed file verifies with that host's offline key from the Keychain (piped in:
+# bash -s reads its script line by line, so `read` takes the key line; journalctl accepts the
+# key only as an argument, on the host). systemd 257's journald writes a repeated same-epoch
+# tag when it closes a file mid-interval, which journalctl --verify rejects (SEALED_CONTINUOUS,
+# systemd#28886); such a file is accepted only if the error is exactly that repeated epoch
+# (N vs N, not a gap), on the file's last tag, every earlier tag verified, and nothing else.
+# Then the independent test: every entry the host wrote between 3 h and 10 min ago is on
+# audit-sink-b, unchanged (timestamp, identifier, message hash).
 for s in a b; do
   key=$(security find-generic-password -s cloud-ref-fss -a "site-$s/host" -w 2>/dev/null)
   if [ -z "$key" ]; then
@@ -189,21 +195,58 @@ for s in a b; do
   vr=$( { echo 'read -r k'; printf '%s\n' "$key"
           cat <<'EOF'
 d=/var/log/journal/$(cat /etc/machine-id)
+echo machine_id=$(cat /etc/machine-id)
 echo active_sealed=$(journalctl --header --file "$d/system.journal" 2>/dev/null | grep -c 'Compatible flags:.*SEALED')
-n=0; bad=0
-for f in "$d"/system*.journal; do
-  journalctl --header --file "$f" 2>/dev/null | grep -q 'Compatible flags:.*SEALED' || continue
+n=0; ok=0; tol=0; bad=0
+for f in "$d"/system@*.journal; do
+  hdr=$(journalctl --header --file "$f" 2>/dev/null)
+  printf '%s\n' "$hdr" | grep -q 'Compatible flags:.*SEALED' || continue
+  printf '%s\n' "$hdr" | grep -q '^State: ARCHIVED' || continue
   n=$((n + 1))
-  journalctl --verify --verify-key="$k" --file "$f" >/dev/null 2>&1 || bad=$((bad + 1))
+  out=$(SYSTEMD_LOG_LEVEL=debug journalctl --verify --verify-key="$k" --file "$f" 2>&1); rc=$?
+  if [ $rc = 0 ]; then ok=$((ok + 1)); continue; fi
+  tags=$(printf '%s\n' "$hdr" | sed -n 's/^Tag objects: //p')
+  last=$(printf '%s\n' "$out" | sed -n 's/.*Checking tag \([0-9]*\)\.\.\..*/\1/p' | tail -1)
+  errs=$(printf '%s\n' "$out" | grep -vE 'Checking tag [0-9]+\.\.\.|^PASS|^FAIL:|File corruption detected|has sealing enabled|^[0-9a-f]+: Epoch sequence not continuous' | grep -ciE 'error|invalid|fail|corrupt|mismatch|tamper|not continuous')
+  rep=$(printf '%s\n' "$out" | grep -cE '^[0-9a-f]+: Epoch sequence not continuous \(([0-9]+) vs \1\)$')
+  if [ "$rep" = 1 ] && [ "$errs" = 0 ] && [ -n "$last" ] && [ "$tags" = $((last + 1)) ]; then
+    tol=$((tol + 1)); echo "tolerated $(basename "$f" | cut -c1-24) last-tag $tags"
+  else
+    bad=$((bad + 1)); echo "badfile $(basename "$f" | cut -c1-24) rc=$rc tags=$tags last=$last rep=$rep other=$errs"
+  fi
 done
 k=
-echo sealed_files=$n
+echo closed_sealed=$n
+echo ok=$ok
+echo tolerated=$tol
 echo bad=$bad
 EOF
         } | if [ $s = a ]; then ash; else bsh; fi)
   key=""
   record "audit.site_${s}_active_journal_sealed" 1 "$(val "$vr" active_sealed)"
-  record "audit.site_${s}_sealed_files_verify" "yes" "$([ "$(val "$vr" sealed_files)" -ge 1 ] 2>/dev/null && [ "$(val "$vr" bad)" = 0 ] && echo yes || echo "no ($(val "$vr" sealed_files) sealed, $(val "$vr" bad) bad)")"
+  record "audit.site_${s}_closed_sealed_files_verify" "0 bad" "$(val "$vr" bad) bad"
+  note() { printf '        %s\n' "$1"; }
+  note "site-$s: closed sealed files $(val "$vr" closed_sealed): $(val "$vr" ok) clean, $(val "$vr" tolerated) with the repeated final epoch (F-60)"
+  printf '%s\n' "$vr" | grep '^badfile' | sed 's/^/        /'
+  # Sink cross-check: host entries [now-3h, now-10min] all on audit-sink-b, unchanged.
+  mid=$(val "$vr" machine_id); now=$(date +%s); from=$((now - 10800)); to=$((now - 600))
+  keys='
+import hashlib, json, sys
+mid = sys.argv[1] if len(sys.argv) > 1 else None
+for l in sys.stdin:
+    e = json.loads(l)
+    if mid and e.get("_MACHINE_ID") != mid: continue
+    m = e.get("MESSAGE", "")
+    if isinstance(m, list): m = bytes(m).decode("utf-8", "replace")
+    print(e["__REALTIME_TIMESTAMP"], hashlib.sha256(("%s|%s" % (e.get("SYSLOG_IDENTIFIER", ""), m)).encode()).hexdigest()[:20])'
+  hk=$(printf '%s\n' "journalctl --system --since @$from --until @$to -o json --output-fields=MESSAGE,SYSLOG_IDENTIFIER | python3 -c '$keys'" | if [ $s = a ]; then ash; else bsh; fi | sort -u)
+  # Per host file (remote-<sender>.journal): a merged `-D` query over both hosts' files returned
+  # one host's entries or the other's depending on the requested fields.
+  src=$([ $s = a ] && echo 10.90.253.1 || echo 10.90.252.1)
+  sk=$(printf '%s\n' "journalctl --file '/var/log/journal/remote/remote-$src*.journal' --since @$from --until @$to -o json --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_MACHINE_ID | python3 -c '$keys' $mid" | vsh 10.90.252.21 | sort -u)
+  hn=$(printf '%s\n' "$hk" | grep -c .); miss=$(comm -23 <(printf '%s\n' "$hk") <(printf '%s\n' "$sk") | grep -c .)
+  note "site-$s: $hn distinct host entries in the last 3 h (up to 10 min ago) compared with the sink copy"
+  record "audit.site_${s}_entries_on_sink_unchanged" "yes" "$([ "${hn:-0}" -gt 0 ] && [ "$miss" = 0 ] && echo yes || echo "no ($miss of $hn missing or different)")"
 done
 
 printf '{"test":"hostplane","timestamp":"%s","checks":[%s],"pass":%s}\n' "$ts" "$checks" "$all_pass" > "$out"

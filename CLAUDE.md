@@ -549,6 +549,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/log-source-check.sh` | Readability + read position per tenant source, rules loaded; drill: tenant B's audit log root-only → `LogSourceUnreadable` pages (critical, tenant b), restored, resolves. |
 | `lab/workstation/ntfy-box.sh`, `lab/verify/ntfy-poll.sh` | Self-hosted ntfy on the operator's third box (Debian package, tailnet :2586 for the phone, HTTPS :8443 pinned cert + `pager` token for obs-core-b, ufw 8443 from Site B only, deny-all); drills read the topic over the tailnet as `phone`. |
 | `lab/bootstrap-pve-host.sh` **`pbs-rotate`**, **`pbs-operator`** + `lab/workstation/pbs-operator.sh`, `lab/verify/pbs-rotation-check.sh` | Site B: regenerate due pbs-b token secrets in place (ACLs kept, new 89-day expiry, refuses while a secret waits); operator@pbs UI login (Admin, password via shadow.json hash, login proven, never reset on re-runs). Drill (32 checks): expiring alert, due vs forced rotation, old 401 / new 200, storages active, ACLs unchanged. |
+| `lab/verify/fss-check.sh` | F-60 drill: rotates both hosts' journals, every closed sealed file clean or repeated-final-epoch only, a one-byte-tampered copy rejected by the same rule (copy removed). |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -740,10 +741,13 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - The pager sink is a systemd dynamic user: the pinned ntfy certificate must reach it as a
   credential like the token (`/etc/cloud-ref/ntfy` is root 0700; curl exit 77 otherwise). The
   playbook's sink post-check (empty notification) can't see that; the probe did (cloud-ref-paging red).
-- RFC F-60 (open, card fss-rotation): pve-site-a's sealed journal failed `--verify` (online file
-  read during writes; after a forced rotation "Epoch sequence not continuous"). Entry-by-entry
-  comparison with audit-sink-b's copy: 0 of 22,878 host entries missing or altered. Neither host
-  had rotated a sealed file before; `hostplane-check`'s audit check stays red until resolved.
+- RFC F-60 (resolved 2026-11-30, card fss-rotation): systemd 257's journald writes a repeated
+  same-epoch tag when it closes a sealed file mid-interval; `journalctl --verify` rejects it
+  (SEALED_CONTINUOUS, systemd#28886). `hostplane-check` verifies closed files only and accepts
+  exactly that case (N vs N on the last tag, all earlier tags OK), plus an entry-by-entry
+  comparison with audit-sink-b (per host file `remote-<sender>.journal`: a merged `-D` query
+  returned one host or the other depending on the fields). `fss-check.sh` rotates both hosts
+  and proves a one-byte-tampered copy is still rejected.
 - Temp-file-and-rename edits drop the executable bit: `chmod +x` afterwards (git shows mode changes).
 - A Python edit `open(p, 'w').write(open(p).read())` truncates before reading: it emptied
   `bootstrap-pve-host.sh` once (restored from Git, edits reapplied). Edit scripts write a
