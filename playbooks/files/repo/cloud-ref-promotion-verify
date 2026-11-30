@@ -1,0 +1,35 @@
+#!/bin/bash
+# Managed by repo.yml (card siteb-mirror): four-eyes promotion check, the same on repo-sync-a
+# (before it promotes) and repo-serve-a (before it accepts a pushed tree).
+#   cloud-ref-promotion-verify --manifest <snapshot-dir>   print the snapshot's manifest hash
+#   cloud-ref-promotion-verify <snapshot-dir>              exit 0 only if approved
+# A snapshot is approved when its PROMOTION request names it, carries the manifest hash of its
+# signed repository metadata (sha256 over "repo sha256(repomd.xml)" lines, sorted), and at least
+# two PROMOTION.<approver>.sig files verify for two different approvers listed in
+# /etc/cloud-ref-repo/promotion-signers (ssh-keygen -Y, namespace cloud-ref-promotion).
+set -euo pipefail
+SIGNERS=/etc/cloud-ref-repo/promotion-signers
+NS=cloud-ref-promotion
+manifest() {
+  local d=$1 r
+  for r in $(ls -1 "$d" | sort); do
+    [ -f "$d/$r/repodata/repomd.xml" ] || continue
+    printf '%s %s\n' "$r" "$(sha256sum < "$d/$r/repodata/repomd.xml" | cut -d' ' -f1)"
+  done | sha256sum | cut -d' ' -f1
+}
+if [ "${1:-}" = --manifest ]; then manifest "${2:?snapshot dir}"; exit 0; fi
+d=${1:?snapshot dir}
+req="$d/PROMOTION"
+[ -s "$req" ] || { echo "no promotion request in $(basename "$d")"; exit 1; }
+[ "$(sed -n 's/^snapshot: //p' "$req")" = "$(basename "$d")" ] || { echo "request names another snapshot"; exit 1; }
+[ "$(sed -n 's/^manifest-sha256: //p' "$req")" = "$(manifest "$d")" ] || { echo "manifest does not match the snapshot content"; exit 1; }
+ok=""
+for sig in "$d"/PROMOTION.*.sig; do
+  [ -e "$sig" ] || continue
+  who=$(basename "$sig" .sig); who=${who#PROMOTION.}
+  case " $ok " in *" $who "*) continue ;; esac
+  ssh-keygen -Y verify -f "$SIGNERS" -I "$who" -n "$NS" -s "$sig" < "$req" >/dev/null 2>&1 && ok="$ok $who"
+done
+n=$(printf '%s\n' $ok | grep -c .)
+[ "$n" -ge 2 ] || { echo "needs two approvers, has $n:${ok:- none}"; exit 1; }
+echo "approved by${ok}"

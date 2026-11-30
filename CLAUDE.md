@@ -391,11 +391,13 @@ old metadata): Sprint 2 adds a snapshot-freshness check + stale-mirror alert. Si
 from Site A over `wg0` (accepted lab coupling). Freshly rebuilt `edge-gw-a`/`repo-sync-a` patch
 from upstream (documented exception). As built 2026-11-29 (Site A, `playbooks/repo.yml`): curated
 mirror, daily snapshot 03:00 into `staging`, `prod` by promotion
-(`ansible-playbook playbooks/repo.yml -e promote=staging`, weekly), clients flag > 9 days as stale.
+(four-eyes since 2026-11-30, card siteb-mirror: `lab/workstation/promote.sh staging`, two approver
+keys `~/.ssh/cloud-ref-approver-{1,2}`, signers in the gitignored `lab/workstation/repo/promotion-signers`;
+repo-sync-a and repo-serve-a both verify), clients flag > 9 days as stale.
 The mirror key is generated on repo-sync-a; its public part lives in the gitignored
 `lab/workstation/repo/`. Since sec-receivers also EPEL 10 and Grafana (Alloy, Loki), sorted by
-signing key (pinned fingerprints); obs-core-b uses the mirror over `wg0`; other Site B clients:
-follow-up. Snapshot now: `repo.yml -e sync=true`.
+signing key (pinned fingerprints); obs-core-b and ca-b use the mirror over `wg0`; edge-gw-b
+patches from upstream like edge-gw-a. Snapshot now: `repo.yml -e sync=true`.
 
 ### Backups and audit
 - pbs-b: per-tenant namespaces, `DatastoreBackup`-only tokens, **one PBS storage definition per
@@ -550,6 +552,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/workstation/ntfy-box.sh`, `lab/verify/ntfy-poll.sh` | Self-hosted ntfy on the operator's third box (Debian package, tailnet :2586 for the phone, HTTPS :8443 pinned cert + `pager` token for obs-core-b, ufw 8443 from Site B only, deny-all); drills read the topic over the tailnet as `phone`. |
 | `lab/bootstrap-pve-host.sh` **`pbs-rotate`**, **`pbs-operator`** + `lab/workstation/pbs-operator.sh`, `lab/verify/pbs-rotation-check.sh` | Site B: regenerate due pbs-b token secrets in place (ACLs kept, new 89-day expiry, refuses while a secret waits); operator@pbs UI login (Admin, password via shadow.json hash, login proven, never reset on re-runs). Drill (32 checks): expiring alert, due vs forced rotation, old 401 / new 200, storages active, ACLs unchanged. |
 | `lab/verify/fss-check.sh` | F-60 drill: rotates both hosts' journals, every closed sealed file clean or repeated-final-epoch only, a one-byte-tampered copy rejected by the same rule (copy removed). |
+| `lab/workstation/promote.sh`, `playbooks/files/repo/cloud-ref-promotion-verify`, `lab/verify/promotion-check.sh` | Four-eyes promotion: request (snapshot + manifest hash) signed by two approvers; verified on repo-sync-a before promoting and on repo-serve-a before accepting a tree. Drill (15 checks): five bad promotions refused, an unapproved push by repo-sync-a root refused, ca-b a full mirror client. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |

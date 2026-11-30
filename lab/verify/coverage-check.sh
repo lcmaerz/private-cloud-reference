@@ -77,7 +77,8 @@ for h in $platform; do
   record "$h.agent_loopback_only" "127.0.0.1:12345" "$(on "$h" "ss -Hltnp | grep '\"alloy\"' | awk '{print \$4}' | sort -u | tr '\n' ' ' | sed 's/ \$//'")"
   record "$h.agent_limits" "201326592 150ms" "$(on "$h" "echo \$(systemctl show alloy -p MemoryMax --value) \$(systemctl show alloy -p CPUQuotaPerSecUSec --value)")"
 done
-for h in edge-gw-a repo-sync-a edge-gw-b ca-b; do
+# ca-b is a full mirror client since siteb-mirror (promotion-check.sh checks it).
+for h in edge-gw-a repo-sync-a edge-gw-b; do
   record "$h.grafana_repo_alloy_only" "includepkgs=alloy" "$(on "$h" "grep -h '^includepkgs' /etc/yum.repos.d/cloud-ref-grafana.repo")"
   record "$h.base_repos_untouched" yes "$(on "$h" "dnf -q repolist 2>/dev/null | awk 'NR>1 {print \$1}' | grep -qx baseos && echo yes || echo no")"
 done

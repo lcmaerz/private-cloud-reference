@@ -26,9 +26,10 @@
 #   forgotten promotion; repo_gpgcheck alone accepts replayed old metadata).
 - name: Package list from the clients
   # AlmaLinux guests that use the mirror: Site A but edge-gw-a and repo-sync-a (they patch
-  # from upstream) and the probe (powered off, drills only); obs-core-b from Site B over wg0
-  # (inter-site flow obs_to_repo).
-  hosts: "site_a:role_obs_core:!role_edge_gw:!role_repo_sync:!role_probe"
+  # from upstream) and the probe (powered off, drills only); from Site B over wg0 obs-core-b
+  # (flow obs_to_repo) and ca-b (siteb-mirror, flow cab_to_repo: it has no other way to patch).
+  # edge-gw-b patches from upstream like edge-gw-a (a rebuilt gateway comes before wg0).
+  hosts: "site_a:role_obs_core:role_ca:!role_edge_gw:!role_repo_sync:!role_probe"
   become: true
   gather_facts: false
   tasks:
@@ -84,6 +85,15 @@
         mode: "0644"
       when: lookup('ansible.builtin.fileglob', playbook_dir ~ '/../lab/workstation/repo/RPM-GPG-KEY-cloud-ref-mirror') | length > 0
 
+    - name: Four-eyes promotion check and approvers (siteb-mirror; lab/workstation/promote.sh --init)
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "{{ playbook_dir }}/files/repo/cloud-ref-promotion-verify", dest: /usr/local/sbin/cloud-ref-promotion-verify, mode: "0755" }
+        - { src: "{{ playbook_dir }}/../lab/workstation/repo/promotion-signers", dest: /etc/cloud-ref-repo/promotion-signers, mode: "0644" }
+
     - name: Receive script (forced command for the push key)
       ansible.builtin.copy:
         dest: /usr/local/sbin/cloud-ref-repo-receive
@@ -110,6 +120,17 @@
           done
           rm -f "$keyring"
           [ "$n" -gt 0 ] || { echo "no signed repositories in the push" >&2; exit 1; }
+          # Four-eyes (siteb-mirror): prod must point at a snapshot approved by two approvers,
+          # matching its content. Only the very first tree (nothing live yet) is let through
+          # unapproved, with a warning, so a fresh mirror can bootstrap.
+          p=$(readlink "$new/prod" || true)
+          if ! why=$(/usr/local/sbin/cloud-ref-promotion-verify "$new/$p" 2>&1); then
+            if [ -e /srv/repo/live ]; then
+              logger -p auth.warning -t cloud-ref-repo-receive "refused: prod ($p) not approved: $why"
+              rm -rf "$new"; echo "refused: prod ($p) not approved: $why" >&2; exit 1
+            fi
+            logger -p auth.warning -t cloud-ref-repo-receive "bootstrap: first tree accepted with unapproved prod ($p): $why"
+          fi
           # Plain readlink: `readlink -f` returns the path itself when live does not exist yet,
           # which would make the new link look like the old tree.
           old=$(readlink /srv/repo/live 2>/dev/null || true)
@@ -281,6 +302,15 @@
         mode: "0644"
       loop: [certificates/step-ca-0.30.2-1.x86_64.rpm, cli/step-cli-0.31.0-1.x86_64.rpm]
 
+    - name: Four-eyes promotion check and approvers (siteb-mirror; lab/workstation/promote.sh --init)
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "{{ playbook_dir }}/files/repo/cloud-ref-promotion-verify", dest: /usr/local/sbin/cloud-ref-promotion-verify, mode: "0755" }
+        - { src: "{{ playbook_dir }}/../lab/workstation/repo/promotion-signers", dest: /etc/cloud-ref-repo/promotion-signers, mode: "0644" }
+
     - name: Mirror tool
       ansible.builtin.copy:
         dest: /usr/local/sbin/cloud-ref-repo
@@ -336,11 +366,19 @@
               logger -t cloud-ref-repo "snapshot $d: $n packages ($(for r in $SIGNED extras; do printf '%s %s ' "$r" "$(ls "$S/$d/$r/Packages" | wc -l)"; done)), staging -> $d"
               echo "snapshot $d ($n packages); staging -> $d; prod -> $(readlink "$R/prod")" ;;
             promote)
-              tgt=${2:?promote <YYYY-MM-DD|staging>}
+              # Four-eyes (siteb-mirror): only with a request signed by two approvers.
+              tgt=${2:?promote <YYYY-MM-DD|staging> <request dir>}
+              in=${3:?promote needs the signed request (lab/workstation/promote.sh)}
               [ "$tgt" = staging ] && tgt=$(basename "$(readlink "$R/staging")")
               [ -d "$S/$tgt" ] || { echo "no snapshot $tgt" >&2; exit 1; }
+              rm -f "$S/$tgt"/PROMOTION*
+              cp "$in"/PROMOTION "$in"/PROMOTION.*.sig "$S/$tgt/"
+              if ! why=$(/usr/local/sbin/cloud-ref-promotion-verify "$S/$tgt" 2>&1); then
+                rm -f "$S/$tgt"/PROMOTION*
+                logger -p auth.warning -t cloud-ref-repo "promotion of $tgt refused: $why"; echo "refused: $why" >&2; exit 1
+              fi
               ln -sfn "snapshots/$tgt" "$R/prod"
-              logger -t cloud-ref-repo "prod -> $tgt"; echo "prod -> $tgt" ;;
+              logger -t cloud-ref-repo "prod -> $tgt ($why)"; echo "prod -> $tgt ($why)" ;;
             push)
               tar -C "$R" -cf - snapshots staging prod | ssh -i /var/lib/cloud-ref-repo/push_ed25519 \
                 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/var/lib/cloud-ref-repo/known_hosts \
@@ -394,9 +432,31 @@
       register: first
       changed_when: "'snapshot' in first.stdout"
 
-    - name: Promotion (on request)
+    - name: Signed promotion request (lab/workstation/promote.sh)
       when: promote is defined
-      ansible.builtin.command: /usr/local/sbin/cloud-ref-repo promote {{ promote }}
+      ansible.builtin.assert:
+        that: promotion_dir is defined
+        fail_msg: promotion needs two approver signatures; run lab/workstation/promote.sh {{ promote }}
+        quiet: true
+
+    - name: Promotion request to repo-sync-a
+      when: promote is defined
+      ansible.builtin.shell: |
+        set -eu
+        rm -rf /var/lib/cloud-ref-repo/promotion-in; install -d -m 0750 /var/lib/cloud-ref-repo/promotion-in
+      changed_when: false
+
+    - name: Promotion request files
+      when: promote is defined
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: /var/lib/cloud-ref-repo/promotion-in/
+        mode: "0640"
+      with_fileglob: ["{{ promotion_dir | default('/nonexistent') }}/PROMOTION*"]
+
+    - name: Promotion (two approvers verified on repo-sync-a)
+      when: promote is defined
+      ansible.builtin.command: /usr/local/sbin/cloud-ref-repo promote {{ promote }} /var/lib/cloud-ref-repo/promotion-in
       changed_when: true
 
     - name: Push to repo-serve-a
@@ -531,6 +591,8 @@
           [ -e "$f" ] || continue
           sed -i 's/^enabled=1/enabled=0/' "$f"
         done
+        # A host that had only the grafana repo of the mirror (metrics-coverage) is a full client now.
+        rm -f /etc/yum.repos.d/cloud-ref-grafana.repo
         grep -l '^enabled=1' /etc/yum.repos.d/almalinux*.repo 2>/dev/null | wc -l
       register: upstream
       changed_when: false
