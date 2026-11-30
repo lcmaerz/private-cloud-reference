@@ -47,7 +47,7 @@ import json, sys, urllib.request
 k = sys.stdin.read().strip()
 try:
     r = urllib.request.urlopen(urllib.request.Request("https://healthchecks.io/api/v3/checks/", headers={"X-Api-Key": k}), timeout=15)
-    print(" ".join("%s=%s" % (c["name"].replace("cloud-ref-", ""), c["status"]) for c in sorted(json.load(r)["checks"], key=lambda c: c["name"])))
+    print(" ".join("%s=%s" % (c["name"].replace("cloud-ref-", ""), c["status"]) for c in sorted(json.load(r)["checks"], key=lambda c: c["name"]) if c["name"] != "cloud-ref-evidence"))
 except Exception as e:
     print("api-error=%s" % type(e).__name__)'
 }

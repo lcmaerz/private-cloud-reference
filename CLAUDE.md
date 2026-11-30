@@ -554,6 +554,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/verify/fss-check.sh` | F-60 drill: rotates both hosts' journals, every closed sealed file clean or repeated-final-epoch only, a one-byte-tampered copy rejected by the same rule (copy removed). |
 | `lab/workstation/promote.sh`, `playbooks/files/repo/cloud-ref-promotion-verify`, `lab/verify/promotion-check.sh` | Four-eyes promotion: request (snapshot + manifest hash) signed by two approvers; verified on repo-sync-a before promoting and on repo-serve-a before accepting a tree. Drill (15 checks): five bad promotions refused, an unapproved push by repo-sync-a root refused, ca-b a full mirror client. |
 | `lab/verify/v08-check.sh` | V-08 (18 checks): marker + fresh backup on Site A, temporary restore storage on Site B with Site A's key from the Keychain escrow, restore to 8230 on `vnetadr` link down, marker sha256 from the restored disk (ro loop mount) before boot, agent answers, RTO < 15 min, Site B's own key refused, everything temporary removed. |
+| `lab/evidence/run.sh`, `suites.conf`, `accepted.conf`, `install-schedule.sh` | Scheduled evidence runner (DORA Art. 25): LaunchAgents daily 04:30 / weekly Sunday 05:30 on the workstation (agent + Keychain keys loaded, wg-oob preflight), per-suite logs + evidence JSON, accepted failures (F-18 only), signed bundle (`~/.ssh/cloud-ref-evidence`) archived on audit-sink-b (`/var/lib/cloud-ref/evidence`, hash-chained manifest), ntfy page on failure, Healthchecks check `cloud-ref-evidence` (success or /fail). Log: `~/Library/Logs/cloud-ref-evidence.log`. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -682,7 +683,11 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - DR restore (2026-11-30, card v08-restore): Site B's tenant-A token has `DatastoreReader` on
   tenant A's namespace (PBS shows `DatastoreBackup` tokens only their own groups); Site A's key
   comes from escrow per restore (temporary storage `pbs-dr-tenant-a`, removed afterwards).
-  Remote `bash -s` scripts that read a secret: send `read -r k` before the secret line.
+  Remote `bash -s` scripts that read a secret: send `read -r k` before the secret line; values
+  with spaces in a `VAR=` preamble need quotes.
+- Evidence runner (2026-11-30): runs from LaunchAgents without a shell's SSH agent; site-b's root
+  key comes from the agent, so run.sh takes launchd's `SSH_AUTH_SOCK` and runs
+  `ssh-add --apple-load-keychain`. Drills that compare Healthchecks states ignore `cloud-ref-evidence`.
 - PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
   come with `pbs-keys`.
 

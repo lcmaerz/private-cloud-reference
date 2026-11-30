@@ -5,7 +5,8 @@
 #   lab/workstation/deadman-keys.sh <account>...    only these (e.g. paging)
 #
 # Asks (hidden input) for the Healthchecks.io ping URLs (site-a-alive, site-a-to-b,
-# site-b-alive; paging: card paging-health) and the project's read-only API key, and stores
+# site-b-alive; paging: card paging-health; evidence: card evidence-runner) and the project's
+# read-only API key, and stores
 # each in the Keychain (service cloud-ref-deadman) through `security -i` on stdin: never in argv, never on screen. Each site only ever receives its own ping URLs
 # (obs.yml reads them from the Keychain); the read-only key stays on the workstation (V-04
 # reads check states with it). Verifies the read-back and that the API key lists exactly the
@@ -14,7 +15,7 @@
 set -eu
 
 service=cloud-ref-deadman
-accounts="site-a-alive site-a-to-b site-b-alive paging api-readonly"
+accounts="site-a-alive site-a-to-b site-b-alive paging evidence api-readonly"
 [ $# -gt 0 ] && accounts="$*"
 
 store() { # account value(env CR_VAL) -> 0 if read back identically
@@ -49,14 +50,14 @@ for acc in $accounts; do
   val=""
 done
 
-# The read-only key must list exactly the four checks.
+# The read-only key must list exactly the five checks (evidence: card evidence-runner).
 names=$(security find-generic-password -s "$service" -a api-readonly -w 2>/dev/null | python3 -I -c '
 import json, sys, urllib.request
 key = sys.stdin.read().strip()
 req = urllib.request.Request("https://healthchecks.io/api/v3/checks/", headers={"X-Api-Key": key})
 with urllib.request.urlopen(req, timeout=20) as r:
     print(" ".join(sorted(c["name"] for c in json.load(r)["checks"])))' 2>/dev/null || true)
-want="cloud-ref-paging cloud-ref-site-a-alive cloud-ref-site-a-to-b cloud-ref-site-b-alive"
+want="cloud-ref-evidence cloud-ref-paging cloud-ref-site-a-alive cloud-ref-site-a-to-b cloud-ref-site-b-alive"
 if [ "$names" = "$want" ]; then echo "==> API key lists: $names"; exit 0; fi
 echo "==> API check FAILED: expected '$want', got '${names:-no answer}'"
 exit 1

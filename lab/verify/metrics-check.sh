@@ -90,7 +90,7 @@ st=$(security find-generic-password -s cloud-ref-deadman -a api-readonly -w 2>/d
 import json, sys, urllib.request
 k = sys.stdin.read().strip()
 r = urllib.request.urlopen(urllib.request.Request("https://healthchecks.io/api/v3/checks/", headers={"X-Api-Key": k}), timeout=15)
-print(" ".join("%s=%s" % (c["name"].replace("cloud-ref-", ""), c["status"]) for c in sorted(json.load(r)["checks"], key=lambda c: c["name"])))' 2>/dev/null)
+print(" ".join("%s=%s" % (c["name"].replace("cloud-ref-", ""), c["status"]) for c in sorted(json.load(r)["checks"], key=lambda c: c["name"]) if c["name"] != "cloud-ref-evidence"))' 2>/dev/null)
 record "monitor.all_up" "paging=up site-a-alive=up site-a-to-b=up site-b-alive=up" "$st"
 
 echo "==> Grafana (through the operator tunnel)"
