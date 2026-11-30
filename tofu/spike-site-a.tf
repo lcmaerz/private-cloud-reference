@@ -127,7 +127,11 @@ resource "proxmox_virtual_environment_vm" "edge_gw_a" {
   network_device = [
     # eth0: WAN on vmbr0 with its own bridged public IPv4. The hypervisor firewall below
     # pins the address (ipfilter) and admits only wg0 and the temporary Day-0 SSH.
-    merge(local.nic, { bridge = "vmbr0", firewall = true }),
+    # The MAC is pinned (V-07): a rebuilt gateway keeps it, in case the hoster binds the
+    # extra IPv4 to it. A pinned MAC no longer triggers the firewall's replacement, so a rebuild
+    # must also replace module.edge_gw_a_wan_firewall.terraform_data.instance (v07-check.sh does;
+    # PVE deletes <vmid>.fw with the VM, E-02).
+    merge(local.nic, { bridge = "vmbr0", firewall = true, mac_address = var.site_a_edge_wan_mac }),
     # eth1: trunk on vmbr90 for the Site A VLANs; nftables on the gateway is the filter.
     merge(local.nic, { bridge = "vmbr90", trunks = "101;102;110;120" }),
   ]

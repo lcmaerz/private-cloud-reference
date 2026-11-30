@@ -184,6 +184,12 @@
         ip route replace {{ r }} dev wg0
         {%   endfor %}
         {% endif %}
+        # Peers whose key is no longer in the config go (V-07: a rebuilt gateway's old key must
+        # not stay a peer). The wanted keys are the rendered wg0.conf's, all set above.
+        want=" $(sed -n 's/^PublicKey = //p' /etc/wireguard/wg0.conf | tr '\n' ' ')"
+        for p in $(wg show wg0 peers); do
+          case "$want" in *" $p "*) ;; *) wg set wg0 peer "$p" remove; echo "removed stale peer $p" ;; esac
+        done
         # The key must still be there.
         [ "$(wg show wg0 private-key)" != "(none)" ]
       changed_when: true

@@ -75,6 +75,16 @@ variable "site_a_wg0_port" {
   }
 }
 
+variable "site_a_edge_wan_mac" {
+  description = "MAC of edge-gw-a's WAN NIC, pinned so a rebuild (V-07) keeps it (SITE_A_EDGE_WAN_MAC in .env)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$", var.site_a_edge_wan_mac))
+    error_message = "site_a_edge_wan_mac must be an upper-case MAC (AA:BB:CC:DD:EE:FF)."
+  }
+}
+
 variable "site_a_ingress_open" {
   description = "Admit tcp/443 from the internet on edge-gw-a's WAN NIC (dmz-ingress; SITE_A_INGRESS_OPEN in .env)."
   type        = bool

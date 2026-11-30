@@ -103,6 +103,7 @@ TF_VAR_site_a_node=$SITE_A_NODE
 TF_VAR_site_a_vm_storage=$SITE_A_VM_STORAGE
 TF_VAR_site_a_edge_wan_address=${SITE_A_EDGE_WAN_ADDR:-}
 TF_VAR_site_a_edge_wan_gateway=${SITE_A_EDGE_WAN_GW:-}
+TF_VAR_site_a_edge_wan_mac=${SITE_A_EDGE_WAN_MAC:-}
 TF_VAR_operator_public_ip=${OPERATOR_PUBLIC_IP:-}
 TF_VAR_site_b_node=$SITE_B_NODE
 TF_VAR_site_b_vm_storage=$SITE_B_VM_STORAGE
@@ -117,7 +118,7 @@ case "${SITE_A_INGRESS_OPEN:-0}" in 1|true) TF_VAR_site_a_ingress_open=true ;; *
 case "${SITE_B_INGRESS_OPEN:-0}" in 1|true) TF_VAR_site_b_ingress_open=true ;; *) TF_VAR_site_b_ingress_open=false ;; esac
 export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_tenant_b_token TF_VAR_site_a_platform_token \
   TF_VAR_site_a_node TF_VAR_site_a_vm_storage TF_VAR_site_a_edge_wan_address \
-  TF_VAR_site_a_edge_wan_gateway TF_VAR_operator_public_ip \
+  TF_VAR_site_a_edge_wan_gateway TF_VAR_site_a_edge_wan_mac TF_VAR_operator_public_ip \
   TF_VAR_site_b_tenant_token TF_VAR_site_b_platform_token TF_VAR_site_b_node \
   TF_VAR_site_b_vm_storage TF_VAR_site_b_edge_wan_address TF_VAR_site_b_edge_wan_gateway \
   TF_VAR_site_b_public_ip TF_VAR_operator_lan_ip TF_VAR_site_a_wg0_port TF_VAR_site_b_wg0_port \
@@ -125,12 +126,14 @@ export TF_VAR_state_passphrase TF_VAR_site_a_tenant_token TF_VAR_site_a_tenant_b
 
 if [ "${1:-}" = "up" ]; then
   shift
-  # Flags go to all three steps; -auto-approve only to the two applies (plan rejects it).
-  approve=""; dry=0; flags=()
+  # Flags go to all three steps; -auto-approve only to the two applies (plan rejects it);
+  # -replace=<addr> only to the plan and phase 1 (V-07): phase 2 would replace it a second time.
+  approve=""; dry=0; flags=(); repl=()
   for f in "$@"; do
     case "$f" in
       -auto-approve) approve="-auto-approve" ;;
       --dry-run) dry=1 ;;
+      -replace=*) repl+=("$f") ;;
       *) flags+=("$f") ;;
     esac
   done
@@ -139,7 +142,7 @@ if [ "${1:-}" = "up" ]; then
   # stop every VM that is already running.
   plan="$here/.up.tfplan"
   trap 'rm -f "$plan"' EXIT
-  tofu -chdir="$here" plan -input=false -var power_on=true -out="$plan" ${flags[@]+"${flags[@]}"} >/dev/null
+  tofu -chdir="$here" plan -input=false -var power_on=true -out="$plan" ${flags[@]+"${flags[@]}"} ${repl[@]+"${repl[@]}"} >/dev/null
   targets=$(tofu -chdir="$here" show -json "$plan" | python3 -I -c '
 import json, sys
 p = json.load(sys.stdin)
@@ -160,7 +163,7 @@ for rc in p.get("resource_changes", []):
     echo "==> phase 1: new resources only, VMs stopped, firewalls applied (power_on=false):"
     t_args=()
     for t in $targets; do echo "      $t"; t_args+=("-target=$t"); done
-    tofu -chdir="$here" apply -input=false $approve -var power_on=false ${flags[@]+"${flags[@]}"} "${t_args[@]}"
+    tofu -chdir="$here" apply -input=false $approve -var power_on=false ${flags[@]+"${flags[@]}"} ${repl[@]+"${repl[@]}"} "${t_args[@]}"
   else
     echo "==> phase 1: nothing new to create; skipped"
   fi
