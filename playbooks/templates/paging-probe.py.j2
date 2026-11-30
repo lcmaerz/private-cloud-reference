@@ -9,6 +9,8 @@
 #    published to the topic and read back by its ID (catches a refused publish: rate limit, ban),
 #    or none succeeded for 2 hours, or
 #  - the pager sink's last real delivery failed and none succeeded since.
+# It also exports the notAfter of the certificate the box serves (validated against the pin) as
+# cloud_ref_ntfy_cert_expiry_timestamp_seconds for the alert NtfyCertExpiring (ntfy-cert-renew).
 #   cloud-ref-paging-probe [--round-trip]     --round-trip: do the round trip now
 import json, os, re, subprocess, sys, time
 
@@ -20,6 +22,7 @@ NTFY_CA = "/etc/cloud-ref/ntfy/ca.crt"
 TOKEN_FILE = "/etc/cloud-ref/ntfy/token"
 SINK_STATE = "/var/lib/cloud-ref-pager-sink/delivery.json"
 STATE = "/var/lib/cloud-ref-paging-probe/state.json"
+TEXTFILE = "/var/lib/cloud-ref/textfile/ntfy-cert.prom"
 RT_EVERY, RT_RETRY, RT_MAX_AGE = 3600, 300, 7200
 
 
@@ -75,6 +78,27 @@ def round_trip(tok):
     return "published message %s not read back" % mid
 
 
+def export_cert():
+    # The served certificate, validated against the pinned bundle like every delivery; nothing
+    # is written when it fails (the health check above reports that).
+    import hashlib, socket, ssl
+    try:
+        ctx = ssl.create_default_context(cafile=NTFY_CA)
+        with socket.create_connection((NTFY_IPS.split(",")[0], NTFY_PORT), timeout=10) as s:
+            with ctx.wrap_socket(s, server_hostname=NTFY_HOST) as t:
+                exp = int(ssl.cert_time_to_seconds(t.getpeercert()["notAfter"]))
+                fp = hashlib.sha256(t.getpeercert(binary_form=True)).hexdigest()
+    except (OSError, ValueError, KeyError):
+        return
+    tmp = TEXTFILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("# HELP cloud_ref_ntfy_cert_expiry_timestamp_seconds notAfter of the ntfy box's served certificate.\n"
+                "# TYPE cloud_ref_ntfy_cert_expiry_timestamp_seconds gauge\n"
+                'cloud_ref_ntfy_cert_expiry_timestamp_seconds{sha256="%s"} %d\n' % (fp[:16], exp))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, TEXTFILE)
+
+
 def main():
     os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
     reasons = []
@@ -104,6 +128,7 @@ def main():
     elif now - st.get("rt_ok", now) > RT_MAX_AGE:
         reasons.append("no successful round trip for %d s" % (now - st["rt_ok"]))
 
+    export_cert()
     sink = load(SINK_STATE)
     if sink.get("last_fail", 0) > sink.get("last_ok", 0):
         reasons.append("pager sink's last delivery failed (%d s ago)" % (now - sink["last_fail"]))

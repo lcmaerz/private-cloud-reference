@@ -3,6 +3,7 @@
 #
 #   lab/workstation/ntfy-box.sh              set up / converge the box (idempotent)
 #   lab/workstation/ntfy-box.sh --phone      copy the phone user's password to the clipboard
+#   lab/workstation/ntfy-box.sh --rotate-cert  new self-signed certificate without a paging gap
 #
 # Box (NTFY_SSH in .env, Debian 13, reached over the operator's tailnet): Debian's ntfy package
 # (no third-party repository), installed with service starts blocked. Two listeners:
@@ -35,6 +36,69 @@ if [ "${1:-}" = --phone ]; then
 fi
 
 box() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$NTFY_SSH" "sudo -n bash -s" ; }
+
+# --rotate-cert (card ntfy-cert-renew): replace the box's self-signed certificate without a gap
+# in paging. 1. a new key and certificate are made on the box (the key never leaves it) but not
+# served; obs-core-b pins old + new. 2. the box serves the new one; obs-core-b proves a real
+# round trip through it (else the box goes back to the old one). 3. obs-core-b pins only the new
+# one and proves it again; the old key is deleted. Alert NtfyCertExpiring warns 60 days ahead.
+if [ "${1:-}" = --rotate-cert ]; then
+  d=lab/workstation/ntfy; pin=$d/ca.crt; log=$d/rotate.log; mkdir -p "$d"
+  pin_obs() { ansible-playbook playbooks/obs.yml --tags ntfy-pin -l obs-core-b >"$log" 2>&1 || { tail -20 "$log"; return 1; }; }
+  served_ok() { # obs-core-b: a real round trip (publish + read back) over the pinned bundle
+    ansible obs-core-b -b -m ansible.builtin.shell -a '/usr/local/sbin/cloud-ref-paging-probe --round-trip' -o 2>/dev/null | grep -q 'round trip ok'; }
+  fpr() { openssl x509 -in "$1" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | cut -c1-16; }
+  echo "==> 1. new key and certificate on the box (not served yet); obs-core-b pins old + new"
+  out=$(box <<'BOX'
+set -eu
+cd /etc/ntfy
+if [ ! -s tls.next.key ]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1095 \
+    -subj /CN=cloud-ref-ntfy -addext subjectAltName=DNS:cloud-ref-ntfy -keyout tls.next.key -out tls.next.crt 2>/dev/null
+  chown root:_ntfy tls.next.key tls.next.crt; chmod 0640 tls.next.key; chmod 0644 tls.next.crt
+fi
+echo "CUR $(base64 -w0 tls.crt)"
+echo "NEXT $(base64 -w0 tls.next.crt)"
+BOX
+)
+  printf '%s\n' "$out" | sed -n 's/^CUR //p' | base64 -d > "$d/cur.crt"
+  printf '%s\n' "$out" | sed -n 's/^NEXT //p' | base64 -d > "$d/next.crt"
+  [ -s "$d/cur.crt" ] && [ -s "$d/next.crt" ] || { echo "no certificates from the box" >&2; exit 1; }
+  echo "    served $(fpr "$d/cur.crt") -> new $(fpr "$d/next.crt") ($(openssl x509 -in "$d/next.crt" -noout -enddate | cut -d= -f2))"
+  cat "$d/cur.crt" "$d/next.crt" > "$pin.new"; mv -f "$pin.new" "$pin"
+  pin_obs; echo "    obs-core-b pins both; health over the pin ok"
+
+  echo "==> 2. the box serves the new certificate"
+  box <<'BOX' | sed 's/^/    /'
+set -eu
+cd /etc/ntfy
+cp -p tls.key tls.prev.key; cp -p tls.crt tls.prev.crt
+mv -f tls.next.key tls.key; mv -f tls.next.crt tls.crt
+systemctl restart ntfy
+for i in $(seq 1 20); do curl -fsk https://127.0.0.1:8443/v1/health >/dev/null 2>&1 && break; sleep 1; done
+echo "box serves $(echo | openssl s_client -connect 127.0.0.1:8443 -servername cloud-ref-ntfy 2>/dev/null | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | cut -c1-16)"
+BOX
+  if ! served_ok; then
+    echo "    round trip from obs-core-b FAILED: the box goes back to the old certificate" >&2
+    box <<'BOX' >/dev/null
+cd /etc/ntfy && mv -f tls.key tls.next.key && mv -f tls.crt tls.next.crt && mv -f tls.prev.key tls.key && mv -f tls.prev.crt tls.crt && systemctl restart ntfy
+BOX
+    exit 1
+  fi
+  echo "    obs-core-b: round trip through the new certificate ok"
+
+  echo "==> 3. obs-core-b pins only the new certificate; the old key goes"
+  cp "$d/next.crt" "$pin.new"; mv -f "$pin.new" "$pin"
+  pin_obs
+  served_ok || { echo "    round trip with the new pin only FAILED (the old key is still on the box as tls.prev.*)" >&2; exit 1; }
+  box <<'BOX'
+rm -f /etc/ntfy/tls.prev.key /etc/ntfy/tls.prev.crt
+BOX
+  rm -f "$d/cur.crt" "$d/next.crt"
+  echo "    round trip ok; pinned $(fpr "$pin"), valid until $(openssl x509 -in "$pin" -noout -enddate | cut -d= -f2)"
+  echo "==> rotated"
+  exit 0
+fi
 store() { # account (value on stdin)
   CR_ACC="$1" CR_SVC="$service" python3 -I -c '
 import os, subprocess, sys

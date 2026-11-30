@@ -334,6 +334,12 @@ have no order and start after the kit, about 45 s later than before (operator OK
   Paging health (card paging-health): `cloud-ref-paging-probe` on obs-core-b (every minute: ntfy
   health over the pinned IPs, hourly priority-1 round trip, the sink's last delivery) pings the
   4th Healthchecks check `cloud-ref-paging`, which pages by email only (ntfy can't report itself).
+  Box certificate (2026-11-30, card ntfy-cert-renew): `lab/workstation/ntfy-box.sh --rotate-cert`
+  (new key on the box, pin old+new via `obs.yml --tags ntfy-pin -l obs-core-b`, switch, real round
+  trip, pin new only; box rolls back on failure); probe exports the served cert's expiry
+  (`cloud_ref_ntfy_cert_expiry_timestamp_seconds`), alerts `NtfyCertExpiring` (< 60 d),
+  `NtfyCertUnknown`; `lab/verify/ntfy-cert-check.sh` daily (`--drill` rotates). Current
+  certificate valid until 2029-11-29 (rotated twice on 2026-11-30).
 - Platform coverage (2026-11-30, card metrics-coverage): Alloy agents on edge gateways, CAs and
   mirror hosts (no listener, 192M/15%) push node metrics + a textfile (unit state; edges: msp-edge
   counters, `ip_forward`) with their `alloy` cert to the own site's collector: alloy-gw-a :43190 /

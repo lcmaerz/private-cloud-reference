@@ -99,6 +99,25 @@ groups:
           severity: critical
         annotations:
           runbook_url: https://runbooks.msp.internal/ingress-certs#{{ '{{' }} $labels.name {{ '}}' }}
+  - name: ntfy-cert
+    rules:
+      # Card ntfy-cert-renew: the paging box's self-signed certificate (3 years) is pinned on
+      # obs-core-b; rotate it with lab/workstation/ntfy-box.sh --rotate-cert. 60 days of notice:
+      # once it expires, ntfy itself can no longer page (the paging check then emails).
+      - alert: NtfyCertExpiring
+        expr: cloud_ref_ntfy_cert_expiry_timestamp_seconds - time() < 60 * 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/ntfy-cert-renew
+      - alert: NtfyCertUnknown
+        expr: absent(cloud_ref_ntfy_cert_expiry_timestamp_seconds) or (time() - timestamp(cloud_ref_ntfy_cert_expiry_timestamp_seconds) > 600)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: https://runbooks.msp.internal/ntfy-cert-renew
   - name: tokens
     rules:
       # Card pbs-token-rotation: PVE and PBS kit tokens (textfiles on the PVE hosts and pbs-b).

@@ -314,6 +314,7 @@
         owner: root
         group: root
         mode: "0700"
+      tags: [ntfy-pin]
 
     - name: Paging box address known (NTFY_PUBLIC_IP in .env)
       ansible.builtin.assert:
@@ -332,7 +333,7 @@
       when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-ntfy -a pager-token >/dev/null 2>&1 && echo yes || echo no') == 'yes'
       notify: Restart pager sink
 
-    - name: ntfy box certificate (pinned; self-signed on the box)
+    - name: ntfy box certificate (pinned; self-signed on the box; old + new during a rotation)
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../lab/workstation/ntfy/ca.crt"
         dest: /etc/cloud-ref/ntfy/ca.crt
@@ -340,6 +341,18 @@
         group: root
         mode: "0644"
       notify: Restart pager sink
+      tags: [ntfy-pin]
+
+    - name: Pinned bundle accepts what the box serves (the sink reloads it as a credential)
+      ansible.builtin.meta: flush_handlers
+      tags: [ntfy-pin]
+
+    - name: ntfy health over the pinned certificate
+      ansible.builtin.command: >-
+        curl -fsS -m 15 -o /dev/null --proto =https --cacert /etc/cloud-ref/ntfy/ca.crt
+        --resolve {{ ntfy_host }}:{{ ntfy_port }}:{{ ntfy_ips[0] }} https://{{ ntfy_host }}:{{ ntfy_port }}/v1/health
+      changed_when: false
+      tags: [ntfy-pin]
 
     - name: ntfy.sh topic of the earlier card gone (alert-paging used ntfy.sh)
       ansible.builtin.file:
