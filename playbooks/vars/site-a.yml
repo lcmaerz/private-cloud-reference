@@ -10,6 +10,8 @@ edge_vlans:
 # repo-sync-a is the platform's only way out: HTTPS to the upstream mirrors (repo-split).
 edge_wan_egress:
   - { name: repo_sync_wan, vlan: 101, src: 10.90.101.13, proto: tcp, port: 443 }
+  # alloy-gw-a's dead-man pings (obs-metrics): the monitor's pinned addresses only.
+  - { name: deadman_a, vlan: 101, src: 10.90.101.10, dst: "{{ deadman_ips }}", proto: tcp, port: 443 }
 # Internal services across VLANs: tenants reach the mirror, ca-a and their own receiver only.
 edge_internal_flows:
   # Agents: client certificates from ca-a, security events to their own receiver port only

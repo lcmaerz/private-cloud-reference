@@ -1,0 +1,24 @@
+# Managed by obs.yml (card obs-metrics). Prometheus and one Loki data source per OrgID, all on
+# loopback (Loki and Prometheus never listen elsewhere; Nginx forwards writes only).
+apiVersion: 1
+deleteDatasources: []
+datasources:
+  - name: Prometheus
+    uid: cr-prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+    editable: false
+{% for p in obs_pipelines %}
+  - name: "Loki {{ p.orgid }}"
+    uid: "cr-loki-{{ p.orgid }}"
+    type: loki
+    access: proxy
+    url: http://127.0.0.1:3100
+    editable: false
+    jsonData:
+      httpHeaderName1: X-Scope-OrgID
+    secureJsonData:
+      httpHeaderValue1: "{{ p.orgid }}"
+{% endfor %}

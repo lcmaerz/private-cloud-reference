@@ -60,7 +60,7 @@ table inet msp-edge {
     # Zero direct workload egress (INV-05). The only exceptions are listed per site
     # (vars/site-*.yml) and counted under their own names; everything else is dropped.
 {% for f in edge_wan_egress | default([]) %}
-    iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname $WAN {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
+    iifname "{{ trunk_if }}.{{ f.vlan }}" ip saddr {{ f.src }} oifname $WAN {% if f.dst is defined %}ip daddr { {{ f.dst | join(', ') }} } {% endif %}{{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
 {% endfor %}
 {% for f in edge_internal_flows | default([]) %}
     iifname "{{ trunk_if }}.{{ f.from_vlan }}" ip saddr {{ f.src }} oifname "{{ trunk_if }}.{{ f.to_vlan }}" ip daddr {{ f.dst }} {{ f.proto }} dport {{ f.port }} counter name "{{ f.name }}" accept
@@ -89,8 +89,8 @@ table inet msp-edge {
   # The WAN exceptions leave with the gateway's address (its WAN NIC's ipfilter admits no other).
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;
-{% for f in edge_wan_egress %}
-    oifname $WAN ip saddr {{ f.src }} masquerade
+{% for src in edge_wan_egress | map(attribute='src') | unique %}
+    oifname $WAN ip saddr {{ src }} masquerade
 {% endfor %}
   }
 {% endif %}

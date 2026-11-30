@@ -1,0 +1,27 @@
+#!/bin/bash
+# Managed by obs.yml (card obs-metrics). alloy-gw-a, every 15 s (cloud-ref-deadman.timer):
+#  - cloud-ref-site-a-alive: Site A's telemetry hub is up (Alloy ready) and has egress.
+#  - cloud-ref-site-a-to-b: the newest metric sample delivered to obs-core-b over wg0 is at most
+#    {{ deadman_max_age }} s old; otherwise a /fail ping (the monitor pages at once instead of
+#    waiting out the grace time). Alive green + to-b red = partition, not a site outage.
+set -u
+m=$(curl -fsS -m 5 http://127.0.0.1:12345/metrics 2>/dev/null) || m=""
+if [ -z "$m" ]; then
+  logger -p daemon.err -t cloud-ref-deadman "Alloy metrics unreachable: no alive ping"
+  exit 1
+fi
+/usr/local/sbin/cloud-ref-deadman-ping site-a-alive || logger -p daemon.err -t cloud-ref-deadman "ping site-a-alive failed"
+sent=$(printf '%s\n' "$m" | awk '/^prometheus_remote_storage_queue_highest_sent_timestamp_seconds\{/ && /component_id="prometheus.remote_write.obs"/ {print $2}' | sort -g | tail -1)
+if [ -z "$sent" ] || [ "$(awk -v s="$sent" 'BEGIN { print (s > 0) }')" != 1 ]; then
+  # Alloy has not sent a sample since it started: neither success nor fail (the grace time covers it).
+  logger -p daemon.notice -t cloud-ref-deadman "no sample sent yet since Alloy started: no to-b ping"
+  exit 0
+fi
+now=$(date +%s)
+age=$(awk -v n="$now" -v s="$sent" 'BEGIN { printf "%d", n - s }')
+if [ "$age" -le {{ deadman_max_age }} ]; then
+  /usr/local/sbin/cloud-ref-deadman-ping site-a-to-b || logger -p daemon.err -t cloud-ref-deadman "ping site-a-to-b failed"
+else
+  logger -p daemon.warning -t cloud-ref-deadman "delivery to obs-core-b stale (${age} s): fail ping"
+  /usr/local/sbin/cloud-ref-deadman-ping site-a-to-b fail || logger -p daemon.err -t cloud-ref-deadman "fail ping site-a-to-b failed"
+fi

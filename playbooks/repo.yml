@@ -126,7 +126,7 @@
   gather_facts: false
   vars:
     serve_ip: "{{ hostvars[groups['role_repo_serve'][0]].cloud_ref.address }}"
-    repo_extra_packages: [nginx, tar, gnupg2, audit, alloy, loki, yara, alertmanager]
+    repo_extra_packages: [nginx, tar, gnupg2, audit, alloy, loki, yara, alertmanager, prometheus, grafana]
     # Upstream signing keys (fingerprints pinned; checked 2026-11-29). key_id = last 16 hex.
     upstream_keys:
       - { repo: almalinux, file: RPM-GPG-KEY-AlmaLinux-10, fpr: EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572 }

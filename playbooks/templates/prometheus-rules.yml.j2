@@ -1,0 +1,26 @@
+# Managed by obs.yml (card obs-metrics).
+groups:
+  - name: dead-man
+    rules:
+      # Always firing. Alertmanager routes it to the dead-man forwarder, which pings the third-
+      # location monitor (check cloud-ref-site-b-alive) with an empty body. The ping proves rule
+      # evaluation, Alertmanager delivery and the egress path; its absence pages via ntfy.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          site: b
+        annotations:
+          runbook_url: https://runbooks.msp.internal/dead-man
+  - name: telemetry
+    rules:
+      # Site A's samples stop arriving (partition, alloy-gw-a down): visible on Site B. The
+      # monitor sees the same from Site A's side (cloud-ref-site-a-to-b) and judges split brain.
+      - alert: SiteATelemetryStale
+        expr: (time() - max(timestamp(up{site="a", role="alloy_gw"}))) > 120 or absent(up{site="a", role="alloy_gw"})
+        for: 1m
+        labels:
+          severity: warning
+          site: a
+        annotations:
+          runbook_url: https://runbooks.msp.internal/site-a-telemetry

@@ -27,8 +27,13 @@
   hosts: role_obs_core
   become: true
   gather_facts: false
+  vars_files:
+    - vars/deadman.yml
   vars:
     loki_retention: 744h   # 31 days
+    prometheus_retention: 31d
+    # Remote-write client certificates (one per Site A gateway) Nginx lets through to Prometheus.
+    metrics_writers: "{{ groups['role_alloy_gw'] | default([]) | map('regex_replace', '^(.*)$', 'metrics.\\1.msp.internal') | list }}"
     # The corpus patterns as one RE2 alternation for the ruler (raw values in stored lines).
     pii_regex: >-
       {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns
@@ -44,10 +49,145 @@
       {%- endfor -%}
       {{ out }}
   tasks:
-    - name: Loki, Nginx and Alertmanager (from the mirror)
+    - name: Loki, Nginx, Alertmanager, Prometheus and Grafana (from the mirror)
       ansible.builtin.dnf:
-        name: [loki, nginx, alertmanager]
+        name: [loki, nginx, alertmanager, prometheus, grafana]
         state: present
+
+    - name: Prometheus rule directory
+      ansible.builtin.file:
+        path: /etc/prometheus/rules
+        state: directory
+        owner: root
+        group: prometheus
+        mode: "0750"
+
+    - name: Prometheus config and rules
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: prometheus
+        mode: "0640"
+      loop:
+        - { src: prometheus.yml.j2, dest: /etc/prometheus/prometheus.yml }
+        - { src: prometheus-rules.yml.j2, dest: /etc/prometheus/rules/cloud-ref.yml }
+      notify: Restart prometheus
+
+    - name: Prometheus on loopback, remote-write receiver on (reached only through Nginx)
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus
+        mode: "0644"
+        content: |
+          # Managed by obs.yml
+          ARGS='--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus --storage.tsdb.retention.time={{ prometheus_retention }} --web.listen-address=127.0.0.1:9090 --web.enable-remote-write-receiver'
+      notify: Restart prometheus
+
+    - name: Prometheus data directory
+      ansible.builtin.file:
+        path: /var/lib/prometheus
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0750"
+
+    - name: Grafana admin password (generated here once; lab/workstation/grafana.sh moves a copy to the Keychain)
+      ansible.builtin.shell: |
+        set -eu
+        f=/etc/grafana/cloud-ref-admin.pw
+        if [ ! -s "$f" ]; then
+          umask 027
+          openssl rand -base64 30 | tr -d '/+=\n' > "$f"
+          chown root:grafana "$f"
+          echo changed
+        fi
+      register: gfpw
+      changed_when: "'changed' in gfpw.stdout"
+      notify: Restart grafana
+
+    - name: Grafana config (loopback, no sign-up, no egress, no telemetry)
+      ansible.builtin.template:
+        src: grafana/grafana.ini.j2
+        dest: /etc/grafana/grafana.ini
+        owner: root
+        group: grafana
+        mode: "0640"
+      notify: Restart grafana
+
+    - name: Grafana provisioning
+      ansible.builtin.template:
+        src: "grafana/{{ item.src }}"
+        dest: "/etc/grafana/provisioning/{{ item.dest }}"
+        owner: root
+        group: grafana
+        mode: "0640"
+      loop:
+        - { src: datasources.yaml.j2, dest: datasources/cloud-ref.yaml }
+        - { src: dashboards.yaml.j2, dest: dashboards/cloud-ref.yaml }
+      notify: Restart grafana
+
+    - name: Grafana dashboard directory
+      ansible.builtin.file:
+        path: /var/lib/grafana/cloud-ref-dashboards
+        state: directory
+        owner: root
+        group: grafana
+        mode: "0750"
+
+    - name: Grafana dashboards
+      ansible.builtin.copy:
+        src: grafana/cloud-ref-overview.json
+        dest: /var/lib/grafana/cloud-ref-dashboards/cloud-ref-overview.json
+        owner: root
+        group: grafana
+        mode: "0640"
+
+    - name: Dead-man ping helper
+      ansible.builtin.template:
+        src: deadman-ping.sh.j2
+        dest: /usr/local/sbin/cloud-ref-deadman-ping
+        mode: "0750"
+
+    - name: Dead-man ping URL directory
+      ansible.builtin.file:
+        path: /etc/cloud-ref/deadman
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Dead-man ping URL (from the workstation Keychain, this site's check only)
+      ansible.builtin.copy:
+        dest: /etc/cloud-ref/deadman/site-b-alive.url
+        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a site-b-alive -w 2>/dev/null || true') }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a site-b-alive >/dev/null 2>&1 && echo yes || echo no') == 'yes'
+
+    - name: Dead-man forwarder (Alertmanager Watchdog -> ping)
+      ansible.builtin.template:
+        src: deadman-forwarder.py.j2
+        dest: /usr/local/sbin/cloud-ref-deadman-forwarder
+        mode: "0750"
+      notify: Restart deadman forwarder
+
+    - name: Dead-man forwarder unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloud-ref-deadman-forwarder.service
+        mode: "0644"
+        content: |
+          # Managed by obs.yml (card obs-metrics)
+          [Unit]
+          Description=cloud-ref: Watchdog notifications -> dead-man ping (loopback)
+          [Service]
+          ExecStart=/usr/local/sbin/cloud-ref-deadman-forwarder
+          SyslogIdentifier=cloud-ref-deadman
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      register: fwdunit
 
     - name: Ruler rule directories (one per OrgID)
       ansible.builtin.file:
@@ -203,13 +343,13 @@
       register: selx
       changed_when: selx.stdout | trim == '1'
 
-    - name: Loki, Nginx, Alertmanager and the pager sink running
+    - name: Loki, Nginx, Alertmanager, Prometheus, Grafana, the pager sink and the forwarder running
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         enabled: true
         state: started
-        daemon_reload: "{{ sinkunit.changed }}"
-      loop: [loki, nginx, prometheus-alertmanager, cloud-ref-pager-sink]
+        daemon_reload: "{{ sinkunit.changed or fwdunit.changed }}"
+      loop: [loki, nginx, prometheus-alertmanager, prometheus, grafana-server, cloud-ref-pager-sink, cloud-ref-deadman-forwarder]
 
     - name: Flush handlers
       ansible.builtin.meta: flush_handlers
@@ -222,8 +362,13 @@
         # Listeners: Loki only on loopback (no memberlist), Nginx only on the VLAN address :443.
         ss -Hltnp | grep '"loki"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
         [ "$(ss -Hltnp | grep '"nginx"' | awk '{print $4}' | sort -u)" = "{{ cloud_ref.address }}:443" ]
-        # Alertmanager and the sink: loopback only, ruler rules loaded for every OrgID.
-        ss -Hltnp | grep -E '"(prometheus-ale|alertmanager|python3)"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
+        # Alertmanager, Prometheus, Grafana, the sink and the forwarder: loopback only.
+        ss -Hltnp | grep -E '"(prometheus-ale|alertmanager|prometheus|grafana|python3)"' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' && exit 1
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:9090/-/ready >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:9090/-/ready >/dev/null
+        curl -fs http://127.0.0.1:9090/api/v1/rules | grep -q '"name":"Watchdog"'
+        for i in $(seq 1 30); do curl -fs http://127.0.0.1:3000/api/health >/dev/null && break; sleep 2; done
+        curl -fs http://127.0.0.1:3000/api/health | grep -q '"database": *"ok"'
         for i in $(seq 1 30); do curl -fs http://127.0.0.1:9093/-/ready >/dev/null && break; sleep 2; done
         curl -fs http://127.0.0.1:9093/-/ready >/dev/null
         {% for o in obs_pipelines %}
@@ -243,13 +388,47 @@
       ansible.builtin.systemd_service:
         name: prometheus-alertmanager
         state: restarted
+    - name: Restart prometheus
+      ansible.builtin.systemd_service:
+        name: prometheus
+        state: restarted
+    - name: Restart grafana
+      ansible.builtin.systemd_service:
+        name: grafana-server
+        state: restarted
+    - name: Restart deadman forwarder
+      ansible.builtin.systemd_service:
+        name: cloud-ref-deadman-forwarder
+        state: restarted
 
 - name: Per-tenant security and app-log receivers (alloy-gw-a)
   hosts: role_alloy_gw
   become: true
   gather_facts: false
+  vars_files:
+    - vars/deadman.yml
   vars:
     obs_core_ip: "{{ hostvars[groups['role_obs_core'][0]].cloud_ref.address }}"
+    # Remote-write buffering (V-04, F-50). Alloy bridges a partition from its WAL only until
+    # max_keepalive_time; once truncation reaches unsent data, everything not already in the
+    # in-memory send queue (shards x capacity) is dropped, newest included. So the queue is sized
+    # for the partition to ride out too: metrics_queue_rate samples/s for metrics_queue_minutes,
+    # over a fixed number of shards (no resharding during an outage), and the keepalive is
+    # 15 min longer. Lab: ~33 samples/s measured, planned 50; ~784 B per buffered sample.
+    metrics_queue_rate: 50
+    metrics_queue_minutes: 30
+    metrics_queue_shards: 2
+    # V-04's overflow phase (-e metrics_queue_test=true): a 200-sample queue and a short WAL
+    # keepalive, so a few minutes of partition overflow it. Restored by obs.yml without the flag.
+    metrics_queue: >-
+      {{ {'shards': 1, 'capacity': 200, 'truncate_frequency': '1m', 'min_keepalive_time': '30s',
+          'max_keepalive_time': '3m', 'comment': 'TEST-SCOPED QUEUE (V-04 overflow phase): restore with obs.yml without metrics_queue_test'}
+         if (metrics_queue_test | default(false) | bool) else
+         {'shards': metrics_queue_shards,
+          'capacity': ((metrics_queue_rate * metrics_queue_minutes * 60) / metrics_queue_shards) | round(0, 'ceil') | int,
+          'truncate_frequency': '5m', 'min_keepalive_time': '5m', 'max_keepalive_time': (metrics_queue_minutes + 15) ~ 'm',
+          'comment': 'Queue: ' ~ metrics_queue_minutes ~ ' min of partition at ' ~ metrics_queue_rate ~ ' samples/s'} }}
+    deadman_max_age: 45
     scrub_patterns: "{{ (lookup('ansible.builtin.file', playbook_dir ~ '/../config/scrub/patterns.json') | from_json).patterns }}"
     ports: { sec: { a: 43181, b: 43182 }, app: { a: 43171, b: 43172 } }
     # C3/C4 application logs keep only these fields (section 6).
@@ -293,6 +472,71 @@
         name: alloy
         enabled: true
         state: started
+
+    - name: Dead-man ping helper and Site A heartbeat
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0750"
+      loop:
+        - { src: deadman-ping.sh.j2, dest: /usr/local/sbin/cloud-ref-deadman-ping }
+        - { src: deadman-site-a.sh.j2, dest: /usr/local/sbin/cloud-ref-deadman }
+
+    - name: Dead-man ping URL directory
+      ansible.builtin.file:
+        path: /etc/cloud-ref/deadman
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Dead-man ping URLs (from the workstation Keychain, this site's checks only)
+      ansible.builtin.copy:
+        dest: "/etc/cloud-ref/deadman/{{ item }}.url"
+        content: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a ' ~ item ~ ' -w 2>/dev/null || true') }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      loop: [site-a-alive, site-a-to-b]
+      when: lookup('ansible.builtin.pipe', 'security find-generic-password -s cloud-ref-deadman -a ' ~ item ~ ' >/dev/null 2>&1 && echo yes || echo no') == 'yes'
+
+    - name: Dead-man heartbeat units (every 15 s)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: cloud-ref-deadman.service
+          content: |
+            # Managed by obs.yml (card obs-metrics)
+            [Unit]
+            Description=cloud-ref: Site A dead-man heartbeat
+            ConditionPathExists=/etc/cloud-ref/deadman/site-a-alive.url
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/cloud-ref-deadman
+        - name: cloud-ref-deadman.timer
+          content: |
+            # Managed by obs.yml (card obs-metrics)
+            [Unit]
+            Description=cloud-ref: Site A dead-man heartbeat every 15 s
+            [Timer]
+            OnBootSec=60
+            OnUnitActiveSec=15
+            AccuracySec=1
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: dmunits
+
+    - name: Dead-man heartbeat timer running
+      ansible.builtin.systemd_service:
+        name: cloud-ref-deadman.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ dmunits.changed }}"
 
     - name: Flush handlers
       ansible.builtin.meta: flush_handlers

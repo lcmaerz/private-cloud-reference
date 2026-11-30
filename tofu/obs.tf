@@ -10,6 +10,9 @@ locals {
   # 4318x: security pipeline (auditd, yara); 4317x: application logs.
   sec_ports = { a = { port = 43181, net = "10.90.110.0/24" }, b = { port = 43182, net = "10.90.120.0/24" } }
   app_ports = { a = { port = 43171, net = "10.90.110.0/24" }, b = { port = 43172, net = "10.90.120.0/24" } }
+  # Dead-man monitor (obs-metrics): hc-ping.com's addresses, the only internet destination of
+  # alloy-gw-a and obs-core-b. Keep in sync with playbooks/vars/deadman.yml.
+  deadman_ips = "159.69.66.229,176.9.71.146,178.63.26.145,188.40.122.95"
 }
 
 resource "proxmox_virtual_environment_vm" "alloy_gw_a" {
@@ -91,6 +94,7 @@ module "alloy_gw_a_firewall" {
     [
       { type = "in", proto = "tcp", dport = "22", source = local.alloy_gw_a.gw, comment = "SSH via edge-gw-a (Ansible jump)" },
       { type = "out", proto = "tcp", dport = "443", dest = local.obs_core_b.ip, comment = "push to obs-core-b (over wg0)" },
+      { type = "out", proto = "tcp", dport = "443", dest = local.deadman_ips, comment = "dead-man pings (hc-ping.com)" },
       { type = "out", proto = "tcp", dport = "443", dest = "10.90.101.12", comment = "step-ca ca-a" },
       { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a" },
       { type = "out", proto = "udp", dport = "53", dest = local.alloy_gw_a.gw, comment = "DNS on edge-gw-a" },
@@ -184,6 +188,7 @@ module "obs_core_b_firewall" {
     { type = "in", proto = "tcp", dport = "443", source = local.alloy_gw_a.ip, comment = "pushes from alloy-gw-a (over wg0)" },
     { type = "in", proto = "tcp", dport = "22", source = local.obs_core_b.gw, comment = "SSH via edge-gw-b (Ansible jump)" },
     { type = "out", proto = "tcp", dport = "443", dest = "10.90.201.12", comment = "step-ca ca-b" },
+    { type = "out", proto = "tcp", dport = "443", dest = local.deadman_ips, comment = "dead-man pings (hc-ping.com)" },
     { type = "out", proto = "tcp", dport = "80", dest = "10.90.101.11", comment = "package mirror repo-serve-a (over wg0)" },
     { type = "out", proto = "udp", dport = "53", dest = local.obs_core_b.gw, comment = "DNS on edge-gw-b" },
     { type = "out", proto = "tcp", dport = "53", dest = local.obs_core_b.gw, comment = "DNS on edge-gw-b" },

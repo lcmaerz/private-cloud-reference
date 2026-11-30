@@ -1,0 +1,27 @@
+#!/usr/bin/python3 -I
+# Managed by obs.yml (card obs-metrics). Alertmanager's dead-man receiver on 127.0.0.1:9098:
+# each Watchdog notification pings check cloud-ref-site-b-alive (at most every 10 s). Nothing
+# from the payload leaves the host: the ping has an empty body.
+import json, subprocess, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+last = [0.0]
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        try:
+            d = json.loads(self.rfile.read(n))
+            firing = any(a.get("labels", {}).get("alertname") == "Watchdog" and a.get("status") == "firing"
+                         for a in d.get("alerts", []))
+        except Exception:
+            firing = False
+        self.send_response(200 if firing else 400)
+        self.end_headers()
+        if firing and time.monotonic() - last[0] >= 10:
+            last[0] = time.monotonic()
+            r = subprocess.run(["/usr/local/sbin/cloud-ref-deadman-ping", "site-b-alive"],
+                               capture_output=True, text=True)
+            print("ping site-b-alive %s" % ("ok" if r.returncode == 0 else "FAILED: " + r.stderr.strip()[:200]),
+                  flush=True)
+    def log_message(self, *a):
+        pass
+HTTPServer(("127.0.0.1", 9098), H).serve_forever()

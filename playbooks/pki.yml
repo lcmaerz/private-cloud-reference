@@ -39,7 +39,8 @@
     # intermediate's name constraints).
     site_names: >-
       {{ groups['site_' ~ site] | map('regex_replace', '$', '.msp.internal') | list + pipeline_names }}
-    # alloy-gw-a's per-tenant write-pipeline client certificates (security and app logs).
+    # alloy-gw-a's write-pipeline client certificates: per tenant (security and app logs) and
+    # one for metrics remote write (obs-metrics).
     pipeline_names: >-
       {%- set out = [] -%}
       {%- for g in groups['role_alloy_gw'] | default([]) if hostvars[g].cloud_ref.site == site -%}
@@ -49,6 +50,7 @@
       {%-       if n not in out %}{% set _ = out.append(n) %}{% endif -%}
       {%-     endfor -%}
       {%-   endfor -%}
+      {%-   set _ = out.append('metrics.' ~ g ~ '.msp.internal') -%}
       {%- endfor -%}
       {{ out }}
     site_ips: "{{ {'a': ['10.90.96.0/19', '10.90.254.1/32'], 'b': ['10.90.192.0/19', '10.90.254.2/32', '10.90.252.0/24']}[site] }}"
@@ -265,7 +267,8 @@
   # them; hosts running Alloy add certificates readable by the alloy group: tenant agents a
   # client certificate, alloy-gw-a its receivers' server certificate plus one client
   # certificate per tenant write pipeline (sec-/app-tenant-<t>.alloy-gw-a.msp.internal, each
-  # of which obs-core-b's Nginx maps to one Loki OrgID). obs-core-b's Nginx uses its host certificate.
+  # of which obs-core-b's Nginx maps to one Loki OrgID) and metrics.alloy-gw-a.msp.internal
+  # (Prometheus remote write). obs-core-b's Nginx uses its host certificate.
   hosts: role_edge_gw:role_ca:role_app:role_alloy_gw:role_obs_core
   become: true
   gather_facts: false
@@ -297,6 +300,7 @@
       {%-     set _ = out.append({'file': k ~ '-tenant-' ~ t, 'name': n, 'sans': [n], 'group': 'alloy'}) -%}
       {%-   endfor -%}
       {%- endfor -%}
+      {%- set _ = out.append({'file': 'metrics', 'name': 'metrics.' ~ fqdn, 'sans': ['metrics.' ~ fqdn], 'group': 'alloy'}) -%}
       {{ out }}
   tasks:
     - name: step-cli package (verified on the workstation)

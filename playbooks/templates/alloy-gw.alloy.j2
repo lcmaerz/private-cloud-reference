@@ -22,9 +22,39 @@ otelcol.receiver.otlp "{{ p.id }}" {
     }
   }
   output {
-    logs = [otelcol.exporter.loki.{{ p.id }}.input]
+    logs    = [otelcol.exporter.loki.{{ p.id }}.input]
+{% if p.kind == 'app' %}
+    metrics = [otelcol.exporter.prometheus.{{ p.id }}.input]
+{% endif %}
   }
 }
+{% if p.kind == 'app' %}
+
+// Metrics on the same port (obs-metrics): tenant and class from the port, overwriting whatever
+// the agent sent, then remote write to obs-core-b (shared WAL below).
+otelcol.exporter.prometheus "{{ p.id }}" {
+  forward_to = [prometheus.relabel.{{ p.id }}.receiver]
+}
+
+prometheus.relabel "{{ p.id }}" {
+  rule {
+    action       = "replace"
+    target_label = "tenant_id"
+    replacement  = "{{ p.tenant }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "data_class"
+    replacement  = "{{ p.data_class }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "site"
+    replacement  = "{{ cloud_ref.site }}"
+  }
+  forward_to = [prometheus.remote_write.obs.receiver]
+}
+{% endif %}
 
 otelcol.exporter.loki "{{ p.id }}" {
   forward_to = [loki.relabel.{{ p.id }}.receiver]
@@ -110,7 +140,74 @@ loki.write "{{ p.id }}" {
       key_file    = "/etc/cloud-ref/tls/{{ p.kind }}-tenant-{{ p.tenant }}.key"
       server_name = "obs-core-b.msp.internal"
     }
+    // No disk WAL for logs (stable features only): a partition is bridged by retries in memory.
+    // 30-s backoff cap: lines drain within ~30 s of healing; 40 retries: ~18 min of partition.
+    // An Alloy restart drops batches still waiting (V-04).
+    min_backoff_period  = "500ms"
+    max_backoff_period  = "30s"
+    max_backoff_retries = 40
   }
   external_labels = {}
 }
 {% endfor %}
+
+// --- metrics: the gateway itself and remote write (card obs-metrics) -----------------------
+prometheus.exporter.unix "self" {
+  set_collectors = ["cpu", "meminfo", "filesystem", "netdev", "loadavg", "pressure", "uname"]
+}
+
+prometheus.exporter.self "alloy" {}
+
+prometheus.scrape "self" {
+  targets         = array.concat(prometheus.exporter.unix.self.targets, prometheus.exporter.self.alloy.targets)
+  scrape_interval = "15s"
+  forward_to      = [prometheus.relabel.platform.receiver]
+}
+
+prometheus.relabel "platform" {
+  rule {
+    action       = "replace"
+    target_label = "site"
+    replacement  = "{{ cloud_ref.site }}"
+  }
+  rule {
+    action       = "replace"
+    target_label = "role"
+    replacement  = "alloy_gw"
+  }
+  rule {
+    action       = "replace"
+    target_label = "instance"
+    replacement  = "{{ inventory_hostname }}"
+  }
+  forward_to = [prometheus.remote_write.obs.receiver]
+}
+
+// Over wg0 to obs-core-b's Nginx (metrics write certificate only). During a WAN partition the
+// samples wait in the WAL and the in-memory send queue ({{ metrics_queue.shards }} x {{ metrics_queue.capacity }}) and are sent once
+// obs-core-b answers again (Prometheus accepts them out of order for 2 h). Once the WAL is
+// truncated past unsent data (max_keepalive_time), everything not in the queue is lost, newest
+// included (F-50).
+// {{ metrics_queue.comment }}
+prometheus.remote_write "obs" {
+  endpoint {
+    url = "https://{{ obs_core_ip }}/api/v1/write"
+    tls_config {
+      ca_file     = "/etc/pki/ca-trust/source/anchors/cloud-ref-root.crt"
+      cert_file   = "/etc/cloud-ref/tls/metrics.crt"
+      key_file    = "/etc/cloud-ref/tls/metrics.key"
+      server_name = "obs-core-b.msp.internal"
+    }
+    queue_config {
+      capacity             = {{ metrics_queue.capacity }}
+      min_shards           = {{ metrics_queue.shards }}
+      max_shards           = {{ metrics_queue.shards }}
+      max_samples_per_send = {{ [metrics_queue.capacity, 2000] | min }}
+    }
+  }
+  wal {
+    truncate_frequency = "{{ metrics_queue.truncate_frequency }}"
+    min_keepalive_time = "{{ metrics_queue.min_keepalive_time }}"
+    max_keepalive_time = "{{ metrics_queue.max_keepalive_time }}"
+  }
+}

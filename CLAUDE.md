@@ -257,7 +257,7 @@ host-plane VM updates come from **`apt-cacher-ng` on pve-site-b at `10.90.252.1:
 | VM | Site | Network | Role |
 | --- | --- | --- | --- |
 | edge-gw-a | A | vmbr0 + vmbr90 trunk | nftables, `wg0`, DNS, NTP, SSH bastion |
-| alloy-gw-a | A | 101 | 8110 `.10`: per-tenant receivers, scrubbing, 512 MB WAL |
+| alloy-gw-a | A | 101 | 8110 `.10`: per-tenant receivers, scrubbing, remote-write queue for 30 min of partition (F-50) |
 | repo-sync-a | A | 101 | WAN 443 only, no tenant ingress; dated snapshots; signs repodata |
 | repo-serve-a | A | 101 | plain HTTP to tenants, no WAN |
 | ca-a | A | 101 | step-ca intermediate A |
@@ -311,12 +311,26 @@ have no order and start after the kit, about 45 s later than before (operator OK
   `app-tenant-<t>`. Loki ruler (15 s): `PIIScrubbingBypassDetected` (corpus as one alternation),
   `CanaryAuditWatch`/`CanaryYaraHit`. Alertmanager (EPEL `prometheus-alertmanager`, loopback) →
   local pager sink (`cloud-ref-pager` in obs-core-b's journal; paging fields only). Deletion
-  filter-and-delete, cancel 1 m, compactor 1 m. Prometheus/Grafana/dead-man: separate card.
+  filter-and-delete, cancel 1 m, compactor 1 m.
+- Metrics + dead-man (2026-11-30, card obs-metrics): agents send node metrics over OTLP to
+  their app port; alloy-gw-a sets `tenant_id`/`data_class`/`site`, adds its own metrics and
+  remote-writes (queue 2 x 45,000 samples, F-50) with `metrics.alloy-gw-a.msp.internal`
+  to Nginx `/api/v1/write` (that cert only) → Prometheus (EPEL, loopback, 31 d, OOO 2 h).
+  Grafana on obs-core-b loopback via SSH tunnel (`lab/workstation/grafana.sh`, password in
+  Keychain `cloud-ref-grafana / admin`). Dead-man = Healthchecks.io + ntfy: `site-a-alive`,
+  `site-a-to-b` (`/fail` when delivery > 45 s old), `site-b-alive` (Watchdog → Alertmanager →
+  loopback forwarder). Ping URLs in Keychain `cloud-ref-deadman` (`lab/workstation/deadman-keys.sh`),
+  on hosts root 0600, egress pinned to hc-ping.com's IPs (`playbooks/vars/deadman.yml` =
+  `tofu/obs.tf` `deadman_ips`). Other alerts still go to the local pager sink only.
 - alloy-gw-a holds one client cert **per tenant write pipeline**. obs-core-b Nginx maps CN →
   single `X-Scope-OrgID`, push endpoints only. Residual: root on alloy-gw-a can still forge writes.
 - Prometheus `out_of_order_time_window: 2h`; Loki ruler hosts `PIIScrubbingBypassDetected`;
   deletion enabled (lab `delete_request_cancel_period: 1m`, assert with a retry loop).
-- WAL 512 MB ≈ 44 min at 200 KB/s, 2.9 h at 50 KB/s.
+- Partition buffering (F-50, V-04): Alloy's remote write bridges a partition from its WAL only
+  until `max_keepalive_time` (45 m); once truncation reaches unsent data, all of it not already
+  in the in-memory queue is lost, newest included (the queue keeps the oldest). Queue = 2 fixed
+  shards x 45,000 = 30 min at a planned 50 samples/s (lab ~33/s, ~67 MiB). Logs: memory
+  retries, 30-s backoff cap, 40 attempts (~18 min).
 - Dead-man: **both sites** send empty-body heartbeat pings (systemd timers) to an external
   monitor in a third location, which judges split-brain. Paging template carries only
   alert name, severity, site, internal runbook URL.
@@ -383,7 +397,7 @@ tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chai
 | --- | --- | --- |
 | V-01/V-02 | Egress + cross-tenant isolation | Two layers tested **separately**: hypervisor layer from `tenant-a-app-01` (packets never reach edge-gw-a, tcpdump shows nothing); gateway layer from `probe-a-110` (edge-gw-a drop counters rise). Includes RFC1918/100.64 targets. |
 | V-03 | Scrubbing + access control | Allowlist + regex + negative corpus; alloy-gw-a read → 403 at Nginx; ruler alert; deletion asserted with retry. |
-| V-04 | WAN partition | Burst exceeding a test-scoped WAL cap; dead-man fires < 90 s; oldest evicted cleanly, no OOM; drain after recovery. |
+| V-04 | WAN partition | Dead-man fires < 90 s (partition, not outage); WAL keepalive + sized send queue hold the backlog, drain after recovery; past a test-scoped keepalive a small queue keeps only the oldest, no OOM (F-50). |
 | V-05 | Detection-pipeline canary | auditd watch + yara rule on `/tmp/canary` reach Alertmanager < 60 s (tests the pipeline, not detection quality). |
 | V-06 | Repo + state hygiene | `dnf` via repo-serve-a, zero tenant egress; `.tfstate`/plan are ciphertext. |
 | V-07 | edge-gw-a rebuild | Destroy/rebuild via the **Day-0 temporary SSH path**, new `wg0` key, re-key peers, re-run V-01/V-02; timed. Location-dependent for the home site. |
@@ -495,7 +509,10 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `playbooks/pki.yml` + `tasks/step-cert.yml` | Play 2 serves every host (edge, CA, app, alloy_gw, obs_core): `host` cert, plus `alloy` cert (group alloy) on tenants and alloy-gw-a, plus `sec-tenant-<t>` write certs on alloy-gw-a (names added to ca-a's policy). One renewal script/timer for every cert in `/etc/cloud-ref/tls/`. |
 | `playbooks/obs.yml` (+ `templates/loki.yaml.j2`, `nginx-obs.conf.j2`, `alloy-gw.alloy.j2`, `alloy-agent.alloy.j2`) | Loki + Nginx on obs-core-b, per-tenant pipelines on alloy-gw-a, auditd/yara/Alloy on the tenants (see Observability). Idempotent. |
 | `lab/verify/sec-receivers-check.sh` (+ `sec-query.py`) | 44 checks: marked events from both tenants under their own OrgID only, gateway labels, IBAN/PAN/AHV/hex redacted and no raw value anywhere, yara and audit canary arrive; proxy: forged OrgID ignored, reads/labels/ready/GET 403, no cert 400, non-pipeline and ca-b certs 403, Loki port closed, ca-b refuses a pipeline name; receivers: own port only, no client cert refused, agent cert accepted, agent limits. |
-| `lab/verify/v03-check.sh` (+ `v03-query.py`) | V-03, 26 checks: allowlist (A, C3), regex + all corpus negatives (B, C2), isolation, app cert 403 for query/labels/delete/rules, bypass push pages `PIIScrubbingBypassDetected` (A only, paging fields only), deletion via API with retry loop, other lines kept, alert resolves. |
+| `lab/verify/v03-check.sh` (+ `v03-query.py`) | V-03, 25 checks: allowlist (A, C3), regex + all corpus negatives (B, C2), isolation, app cert 403 for query/labels/delete/rules, bypass push pages `PIIScrubbingBypassDetected` (A only, paging fields only), deletion via API with retry loop, other lines kept, alert resolves. |
+| `playbooks/obs.yml` (obs-metrics) + `templates/prometheus*.j2`, `grafana/`, `deadman-*.j2`, `files/grafana/` | Prometheus + rules (Watchdog, `SiteATelemetryStale`), Alertmanager dead-man route, Nginx remote-write location, Grafana (loopback, provisioned data sources per OrgID + overview dashboard), dead-man forwarder (B) and heartbeat timer (A, 15 s). `-e metrics_queue_test=true` = V-04's test-scoped 200-sample queue. |
+| `lab/verify/metrics-check.sh` | Listeners loopback-only, remote write only with the metrics cert (no reads, other certs 403), series and gateway labels, delivery fresh, pinned egress (monitor yes, anything else no), ping URL files, heartbeats, monitor all up, Grafana login/anonymous/sign-up/data sources/dashboard via the tunnel. |
+| `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
 | `lab/verify/test-3.sh` | Test 3 on either host: operator path; outside path closed (A: from edge-gw-a's WAN, B: from the operator LAN); spoofed operator source from a temporary netns (veth `192.0.2.0/30`, removed afterwards) with a control connection, counted on `wg-oob` with `ETH_P_ALL`; RFC `msp_oob` table loaded temporarily, `proxmox-firewall` restarted, tables and steps 1-3 rechecked, guests on `vmbr0` compared; `vmbr0` forwarding, `nftables.service`, `br_netfilter`. Step 7 needs Site B's host plane. |
@@ -645,6 +662,22 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
 - Deletion with 1 m cancel period + 1 m compactor took 85-204 s: drills must retry.
 - Two corpus negatives embed a test value inside a longer hex ID on purpose; raw-value checks
   exclude them. Test 2's capture excludes the tenant's permitted flows (mirror, CA, receivers).
+
+**Lab findings (obs-metrics, 2026-11-30):**
+- RFC F-50: Alloy's remote write bridges a partition from its WAL only until `max_keepalive_time`;
+  after that everything not in the in-memory queue is lost, newest included. Queue sized (2 x
+  45,000, ~67 MiB) and keepalive 45 m. F-51: the operator and edge-gw-b share one public address,
+  so partition drills match edge-gw-b's endpoint port. F-52: the operator's Healthchecks grace is
+  10 min (silent site pages after up to 11 min; partitions page at once via `/fail`).
+- Prometheus 3.15 (EPEL) and Grafana 13 (Grafana repo) come from the mirror; Grafana's
+  `$__file{}` admin password only applies at first start (rotation: `grafana cli admin
+  reset-admin-password --password-from-stdin`). Ansible's default (YAML) callback prints a
+  `slurp`ed file's content: use the JSON callback for secrets (the Grafana password leaked into
+  the session once and was rotated).
+- nft: a chain's closing brace needs its own line; `fwd`/`out` are reserved chain names.
+- Alloy's `samples_in_total` stays 0: the WAL counter is
+  `prometheus_remote_write_wal_samples_appended_total`. Lab rate ~33 samples/s, ~26 B/sample on the wire.
+- Never edit a running drill script: bash reads it as it goes (an empty evidence file once).
 
 **Lab findings (sec-receivers, 2026-11-29):**
 - RFC F-44: `wg syncconf` / `systemctl reload wg-quick@wg0` with our key-less `wg0.conf` removed the

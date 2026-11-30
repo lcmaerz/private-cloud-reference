@@ -1,0 +1,8 @@
+# Dead-man monitor in the third location (card obs-metrics): Healthchecks.io, pinged over HTTPS
+# with an empty body from alloy-gw-a (Site A) and obs-core-b (Site B). Their only internet path:
+# edge-gw-* forwards them to exactly these addresses on 443 (edge_wan_egress) and their
+# hypervisor firewall allows nothing else out (tofu/obs.tf local.deadman_ips: keep in sync;
+# metrics-check.sh compares them). The ping scripts pin the name to these addresses (no DNS),
+# so a change on the provider's side fails loud (missing pings page).
+deadman_host: hc-ping.com
+deadman_ips: [159.69.66.229, 176.9.71.146, 178.63.26.145, 188.40.122.95]

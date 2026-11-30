@@ -1,0 +1,15 @@
+#!/bin/bash
+# Managed by obs.yml (card obs-metrics). Pings the third-location dead-man monitor.
+#   cloud-ref-deadman-ping <check> [fail]
+# The ping URL (a secret: whoever holds it can ping the check) is read from
+# /etc/cloud-ref/deadman/<check>.url and handed to curl on stdin, never in argv. Empty body.
+# No DNS: the monitor's addresses are pinned (they are also the only ones the edge gateway and
+# the hypervisor firewall let through); TLS still verifies the name.
+set -eu
+check=$1
+f=/etc/cloud-ref/deadman/$check.url
+[ -r "$f" ] || { echo "no ping URL for $check" >&2; exit 2; }
+url=$(cat "$f")
+[ "${2:-}" = fail ] && url="$url/fail"
+printf 'url = "%s"\n' "$url" | curl -fsS -m 10 --retry 2 --retry-delay 1 -o /dev/null \
+  --proto '=https' --resolve '{{ deadman_host }}:443:{{ deadman_ips | join(",") }}' -K -

@@ -15,6 +15,7 @@
   gather_facts: true
   vars_files:
     - "vars/site-{{ cloud_ref.site }}.yml"
+    - vars/deadman.yml
   vars:
     wan_if: eth0
     trunk_if: eth1

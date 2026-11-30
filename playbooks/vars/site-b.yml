@@ -5,6 +5,11 @@ edge_vlans:
   - { id: 201, role: platform, name: platform }
   - { id: 210, role: tenant, name: tenant-a-dr, tenant: a }
 
+# Exceptions to "nothing is forwarded" (INV-05), counted: obs-core-b's dead-man pings
+# (obs-metrics), to the monitor's pinned addresses only (vars/deadman.yml).
+edge_wan_egress:
+  - { name: deadman_b, vlan: 201, src: 10.90.201.10, dst: "{{ deadman_ips }}", proto: tcp, port: 443 }
+
 # Inter-site flows over wg0 (card sec-receivers), mirrored from vars/site-a.yml.
 edge_intersite_flows:
   - { name: alloy_to_obs, dir: in, vlan: 201, src: 10.90.101.10, dst: 10.90.201.10, proto: tcp, port: 443 }
