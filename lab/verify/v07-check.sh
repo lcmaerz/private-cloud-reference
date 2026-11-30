@@ -55,7 +55,8 @@ finish() {
   if [ "$all_pass" = true ]; then echo "==> PASS"; exit 0; fi
   echo "==> FAIL"; exit 1
 }
-stop() { # step message: abort with how to resume
+stop() { # step message: abort with how to resume (the time until the resume is not RTO)
+  date +%s > "$state.stopped"
   echo "==> STOPPED in step $1: $2" >&2
   echo "    log: $repo/$log; fix the cause, then: $0 --run --from $1" >&2
   record "step_$1.completed" yes no; finish
@@ -114,12 +115,17 @@ if [ "$from" = 1 ]; then
   date +%s > "$state.t0"
 fi
 t0=$(cat "$state.t0")
+# Time spent stopped between runs is left out of the RTO.
+if [ -s "$state.stopped" ]; then
+  echo $(( $(cat "$state.paused" 2>/dev/null || echo 0) + $(date +%s) - $(cat "$state.stopped") )) > "$state.paused"
+  rm -f "$state.stopped"
+fi
 
 if [ "$from" -le 1 ]; then
   echo "==> 1. Revoke edge-gw-a's certificates on ca-a"
   for s in $serials; do
-    r=$(on ca-a "o='--ca-url https://10.90.101.12 --root /etc/step-ca/certs/root_ca.crt'; t=\$(step-cli ca token $s --revoke --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \$o --not-after 5m) && step-cli ca revoke $s --token \"\$t\" --reason 'V-07: edge-gw-a rebuilt (assumed compromised)' \$o 2>&1 | tail -1")
-    printf '%s\n' "$r" | grep -qiE 'revoked|already' || stop 1 "revoke $s: $r"
+    r=$(on ca-a "o='--ca-url https://10.90.101.12 --root /etc/step-ca/certs/root_ca.crt'; t=\$(step-cli ca token $s --revoke --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \$o --not-after 5m) && step-cli ca revoke $s --token \"\$t\" --reason 'V-07: edge-gw-a rebuilt (assumed compromised)' \$o 2>&1")
+    printf '%s\n' "$r" | grep -qiE 'revoked' || stop 1 "revoke $s: $(printf '%s' "$r" | tr '\n' ' ')"
   done
 fi
 if [ "$from" -le 2 ]; then
@@ -148,7 +154,9 @@ if [ "$from" -le 4 ]; then
   echo "            PublicKey = $(cat lab/workstation/keys/edge-gw-a.wg0.pub)"
   echo "            (full peer block in lab/workstation/wg-oob.conf), save, reactivate."
   printf '    press Enter when done: '; read -r _ </dev/tty
-  i=0; until ping -c1 -t2 10.90.254.1 >/dev/null 2>&1; do i=$((i + 1)); [ $i -ge 30 ] && stop 4 "10.90.254.1 not reachable over wg0"; sleep 2; done
+  # SSH over wg0 as Ansible does (bound to 10.90.254.10): the gateway answers no ping from the
+  # operator, and macOS would send one from 10.90.253.10 anyway.
+  i=0; until ansible edge-gw-a -m ansible.builtin.ping -o >/dev/null 2>&1; do i=$((i + 1)); [ $i -ge 30 ] && stop 4 "edge-gw-a not reachable over wg0 (SSH)"; sleep 2; done
   note "operator tunnel edit: $(( $(date +%s) - tw )) s"
 fi
 if [ "$from" -le 5 ]; then
@@ -169,8 +177,9 @@ echo "==> 7. Checks"
 lab/verify/edge-day0-check.sh site-a >>"$log" 2>&1; record check.edge_day0 0 "$?"
 lab/verify/edge-nft-check.sh site-a >>"$log" 2>&1; record check.edge_nft 0 "$?"
 lab/verify/test-2.sh site-a isolation >>"$log" 2>&1; record check.v01_v02_isolation 0 "$?"
-rto=$(( $(date +%s) - t0 ))
-note "RTO (revocation to isolation drill passed): $rto s"
+paused=$(cat "$state.paused" 2>/dev/null || echo 0)
+rto=$(( $(date +%s) - t0 - paused ))
+note "RTO (revocation to isolation drill passed, $paused s stopped left out): $rto s"
 lab/verify/ingress-check.sh >>"$log" 2>&1; record check.ingress_site_a 0 "$?"
 lab/verify/metrics-check.sh >>"$log" 2>&1; record check.intersite_metrics 0 "$?"
 newkey=$(on edge-gw-a 'cat /etc/wireguard/wg0.pub')
@@ -181,9 +190,9 @@ wg show wg-metrics peers | grep -cxF '$oldkey'
 EOF
 )"
 for s in $serials; do
-  r=$(on ca-a "o='--ca-url https://10.90.101.12 --root /etc/step-ca/certs/root_ca.crt'; t=\$(step-cli ca token $s --revoke --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \$o --not-after 5m) && step-cli ca revoke $s --token \"\$t\" \$o 2>&1 | tail -1")
-  record "pki.old_serial_${s: -8}_revoked" yes "$(printf '%s' "$r" | grep -qi 'already' && echo yes || echo "no ($r)")"
+  r=$(on ca-a "o='--ca-url https://10.90.101.12 --root /etc/step-ca/certs/root_ca.crt'; t=\$(step-cli ca token $s --revoke --provisioner cloud-ref-ansible --provisioner-password-file /etc/step-ca/secrets/provisioner-password \$o --not-after 5m) && step-cli ca revoke $s --token \"\$t\" \$o 2>&1")
+  record "pki.old_serial_${s: -8}_revoked" yes "$(printf '%s' "$r" | grep -qi 'is already revoked' && echo yes || echo "no ($(printf '%s' "$r" | tr '\n' ' ' | cut -c1-120))")"
 done
 record rto.under_60_min yes "$([ "$rto" -lt 3600 ] && echo yes || echo "no ($rto s)")"
-rm -f "$state" "$state.t0"
+rm -f "$state" "$state.t0" "$state.paused" "$state.stopped"
 finish

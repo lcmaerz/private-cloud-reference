@@ -14,7 +14,7 @@
 # Intermediates: 1 year, pathlen 0, critical name constraints: DNS msp.internal (and below),
 # IP ranges of their own site only, so a compromised ca-a cannot issue for Site B addresses:
 #   site-a  10.90.96.0/19 (VLANs 96-127: 101, 102, 110, 120)  10.90.254.1/32 (edge-gw-a wg0)
-#   site-b  10.90.192.0/19 (VLANs 192-223: 201, 202, 210)     10.90.254.2/32 (edge-gw-b wg0)
+#   site-b  10.90.192.0/19 (VLANs 192-223: 201, 202, 210, 220) 10.90.254.2/32 (edge-gw-b wg0)
 #           10.90.252.0/24 (Site B host plane)
 # Bash 3.2.
 set -eu

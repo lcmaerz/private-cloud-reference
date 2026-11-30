@@ -78,7 +78,13 @@ record gw.input_policy drop "$(val input_policy)"
 record gw.forward_policy drop "$(val forward_policy)"
 
 rules=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "${sudo}sed -n '/^\[RULES\]/,\$p' /etc/pve/firewall/$vmid.fw" 2>/dev/null | grep -E '^(IN|OUT) ' | sed 's/ #.*//')
-record hv.wan_rules_in "IN ACCEPT -i net0 -p udp -dport $port" "$(printf '%s\n' "$rules" | grep '^IN ')"
+# wg0, plus public HTTPS while the site's ingress is open (dmz-ingress, SITE_*_INGRESS_OPEN).
+open_var=SITE_A_INGRESS_OPEN; [ "$site" = site-b ] && open_var=SITE_B_INGRESS_OPEN
+eval "ing=\${$open_var:-0}"
+want_in="IN ACCEPT -i net0 -p udp -dport $port"
+[ "$ing" = 1 ] && want_in="$want_in
+IN ACCEPT -i net0 -p tcp -dport 443"
+record hv.wan_rules_in "$want_in" "$(printf '%s\n' "$rules" | grep '^IN ')"
 
 if [ "$site" = site-b ]; then
   # edge-gw-b's WAN is the operator's LAN: outbound it may reach only the router there.

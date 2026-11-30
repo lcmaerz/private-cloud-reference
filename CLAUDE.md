@@ -590,7 +590,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/evidence/run.sh`, `suites.conf`, `accepted.conf`, `install-schedule.sh` | Scheduled evidence runner (DORA Art. 25): LaunchAgents daily 04:30 / weekly Sunday 05:30 on the workstation (agent + Keychain keys loaded, wg-oob preflight), per-suite logs + evidence JSON, accepted failures (F-18 only), signed bundle (`~/.ssh/cloud-ref-evidence`) archived on audit-sink-b (`/var/lib/cloud-ref/evidence`, hash-chained manifest), ntfy page on failure, Healthchecks check `cloud-ref-evidence` (success or /fail). Log: `~/Library/Logs/cloud-ref-evidence.log`. |
 | `tofu/dmz-site-b.tf`, `lab/workstation/failover.sh`, `lab/verify/failover-check.sh`, `lab/router/mikrotik-ingress-b.rsc.example` | Site B DR ingress and operator-triggered failover (see Ingress). |
 | `tofu/dmz.tf`, `playbooks/ingress.yml`, `lab/workstation/{desec-token,ingress-certs}.sh`, `lab/verify/ingress-check.sh` | DMZ ingress (Site A): proxy VM + firewall, edge DNAT/flows in `vars/site-a.yml` (`edge_ingress`), keys/CSRs on the hosts, ACME on the workstation, deploy, renewal, V-09 drill (see Ingress). |
-| `lab/verify/v07-check.sh` | V-07 (card v07-edge-rebuild): default dry run (preflight: wg0, operator at OPERATOR_PUBLIC_IP, WAN MAC pinned = `SITE_A_EDGE_WAN_MAC`, key handed over, cert serials, ca-a health, the replace plan = VM + 4 firewall resources, edge-nft baseline). `--run` (typed confirmation; `--from N` resumes): revoke certs, `run.sh up -replace=...` with Day-0 SSH, `edge-day0.sh`, re-key edge-gw-b (stale peers removed), host-metrics, operator tunnel edit (manual pause, timed), close Day-0, converge, checks + RTO. Not run for real yet. |
+| `lab/verify/v07-check.sh` | V-07 (card v07-edge-rebuild): default dry run (preflight: wg0, operator at OPERATOR_PUBLIC_IP, WAN MAC pinned = `SITE_A_EDGE_WAN_MAC`, key handed over, cert serials, ca-a health, the replace plan = VM + 4 firewall resources, edge-nft baseline). `--run` (typed confirmation; `--from N` resumes): revoke certs, `run.sh up -replace=...` with Day-0 SSH, `edge-day0.sh`, re-key edge-gw-b (stale peers removed), host-metrics, operator tunnel edit (manual pause, timed), close Day-0, converge, checks + RTO; stops are left out of the RTO. Run 2026-11-30: pass, RTO 987 s active (F-67, F-68). |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -726,6 +726,14 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   `ssh-add --apple-load-keychain`. Drills that compare Healthchecks states ignore `cloud-ref-evidence`.
 - PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
   come with `pbs-keys`.
+
+**Lab findings (V-07 run, 2026-11-30):**
+- edge-gw-a rebuilt for real: certificates revoked, VM + WAN firewall replaced (pinned MAC), new wg0
+  key after 162 s, peers re-keyed (old key gone from edge-gw-b and pve-site-a), operator tunnel
+  edited by hand, Day-0 closed, converged in 282 s; all checks pass; RTO 987 s active.
+- RFC F-67: the drill's wg0 ping check could never pass (the gateway answers no operator ping;
+  macOS sends from 10.90.253.10); SSH over wg0 now. F-68: Test 2 counted replies to the DMZ health
+  checks, edge-day0-check missed the ingress rule, the revocation check read the wrong line.
 
 **Lab findings (v07 prep, 2026-11-30):**
 - RFC F-65 (`run.sh up` passed `-replace` to phase 2 too; now plan + phase 1 only), F-66 (pinned
@@ -996,9 +1004,13 @@ FSS, apt-cacher-ng instead of `vmbr91` → WAN (keeps `vmbr0` non-forwarding), f
 | R-05 | Resolved (wg-oob) · Accepted (lab hosts keep the operator's own Tailscale + `serve`; not part of the kit) |
 | T1, T4, T5, T6 | Resolved; scheduled evidence runner deferred to v0.2 |
 
-Production prerequisites (not lab scope): 3-node clusters per site, remote Tofu state with
-locking + OpenBao/KMS, LUKS/ZFS encryption at rest, WORM log retention, central IdP + per-person
-SSH certs + break-glass, four-eyes change review, CVE scanning tied to mirror promotion.
+Production prerequisites and scaling seams: RFC section 11 (lab constraint vs. production table).
+Seams: (1) the tenant ceiling is the CA name-constrained /19 per site (A 10.90.96.0/19 = VLANs 96-127,
+B 10.90.192.0/19 = 192-223), not the VLAN-ID cap: at stride 10 Site B holds only 210/220 (at the
+ceiling), stride 1 gives 25 (A) / 21 (B DR); more = re-issue both intermediates; (2) per-tenant facts
+in hand-kept lists -> one tenants file (the operator tunnel carries no tenant routes; inter-site
+AllowedIPs stay per-flow /32 on purpose); (3) alloy-gw-a is one failure domain -> shard by data class
+or cohort; (4) one OpenTofu root -> per-site and per-tenant roots with locking.
 
 ---
 

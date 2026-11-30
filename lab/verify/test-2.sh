@@ -107,6 +107,9 @@ while time.time() < end:
         if 22 in (sp, dp): continue
         if dst == gwip and dp in (53, 123): continue
         if proto == 6 and (socket.inet_ntoa(dst), dp) in permitted: continue
+        # Replies of the public ingress flow: the DMZ proxy connects to the tenant's ingress port
+        # (and health-checks it every 5 s, F-63); the tenant only answers from that port.
+        if proto == 6 and socket.inet_ntoa(dst) == "10.90.102.10" and sp == {110: 8443, 120: 8008}.get($vlan, 0): continue
     n += 1
     k = "%s/%d:%s" % (socket.inet_ntoa(dst), proto, dp)
     seen[k] = seen.get(k, 0) + 1
