@@ -80,7 +80,8 @@ EOF
 record pbs.namespaces "tenant-a tenant-b" "$(val "$p" ns)"
 record pbs.acl.site_a_tenant_a "/datastore/cloud-ref/tenant-a:DatastoreBackup" "$(val "$p" 'acl_cloudref-site-a_pbs_tenant-a')"
 record pbs.acl.site_a_tenant_b "/datastore/cloud-ref/tenant-b:DatastoreBackup" "$(val "$p" 'acl_cloudref-site-a_pbs_tenant-b')"
-record pbs.acl.site_b_tenant_a "/datastore/cloud-ref/tenant-a:DatastoreBackup" "$(val "$p" 'acl_cloudref-site-b_pbs_tenant-a')"
+# DR (V-08): Site B's tenant-A token also reads (restores) what Site A backed up.
+record pbs.acl.site_b_tenant_a "/datastore/cloud-ref/tenant-a:DatastoreBackup /datastore/cloud-ref/tenant-a:DatastoreReader" "$(val "$p" 'acl_cloudref-site-b_pbs_tenant-a')"
 record pbs.prune.tenant_a "tenant-a/daily/7/4/3" "$(val "$p" prune_cloud-ref-tenant-a)"
 record pbs.prune.tenant_b "tenant-b/daily/7/4/3" "$(val "$p" prune_cloud-ref-tenant-b)"
 record pbs.gc_daily daily "$(val "$p" gc)"

@@ -1174,6 +1174,12 @@ for pair in site-a:tenant-a site-a:tenant-b site-b:tenant-a; do
   fi
   proxmox-backup-manager acl update "/datastore/\$st/\$t" DatastoreBackup --auth-id "\$u!\$t" >/dev/null
 done
+# DR (V-08): Site B's tenant-A token restores what Site A backed up. PBS shows a DatastoreBackup
+# token only the groups it owns, so it gets DatastoreReader on that namespace (read and restore;
+# no prune, no delete). Its own backups stay DatastoreBackup.
+for id in "cloudref-site-b@pbs" "cloudref-site-b@pbs!tenant-a"; do
+  proxmox-backup-manager acl update "/datastore/\$st/tenant-a" DatastoreReader --auth-id "\$id" >/dev/null
+done
 for t in tenant-a tenant-b; do
   id="cloud-ref-\$t"
   if proxmox-backup-manager prune-job list --output-format json | grep -q "\"id\":\"\$id\""; then

@@ -433,7 +433,7 @@ tenant VM); public DNS failover provider goes in the DORA Art. 28/30 supply-chai
 | V-05 | Detection-pipeline canary | auditd watch + yara rule on `/tmp/canary` reach Alertmanager < 60 s (tests the pipeline, not detection quality). |
 | V-06 | Repo + state hygiene | `dnf` via repo-serve-a, zero tenant egress; `.tfstate`/plan are ciphertext. |
 | V-07 | edge-gw-a rebuild | Destroy/rebuild via the **Day-0 temporary SSH path**, new `wg0` key, re-key peers, re-run V-01/V-02; timed. Location-dependent for the home site. |
-| V-08 | PBS restore (v0.2) | Restore latest tenant-a snapshot on Site B, boot isolated, checksums, within RTO. |
+| V-08 | PBS restore | Restore latest tenant-a snapshot on Site B, boot isolated, checksums, within RTO. Built: `v08-check.sh` (RTO 37 s, 10 GiB thin). |
 
 ---
 
@@ -553,6 +553,7 @@ Three VMs: `edge-gw-a`, `tenant-a-app-01`, `probe-a-110` (powered off). Each tes
 | `lab/bootstrap-pve-host.sh` **`pbs-rotate`**, **`pbs-operator`** + `lab/workstation/pbs-operator.sh`, `lab/verify/pbs-rotation-check.sh` | Site B: regenerate due pbs-b token secrets in place (ACLs kept, new 89-day expiry, refuses while a secret waits); operator@pbs UI login (Admin, password via shadow.json hash, login proven, never reset on re-runs). Drill (32 checks): expiring alert, due vs forced rotation, old 401 / new 200, storages active, ACLs unchanged. |
 | `lab/verify/fss-check.sh` | F-60 drill: rotates both hosts' journals, every closed sealed file clean or repeated-final-epoch only, a one-byte-tampered copy rejected by the same rule (copy removed). |
 | `lab/workstation/promote.sh`, `playbooks/files/repo/cloud-ref-promotion-verify`, `lab/verify/promotion-check.sh` | Four-eyes promotion: request (snapshot + manifest hash) signed by two approvers; verified on repo-sync-a before promoting and on repo-serve-a before accepting a tree. Drill (15 checks): five bad promotions refused, an unapproved push by repo-sync-a root refused, ca-b a full mirror client. |
+| `lab/verify/v08-check.sh` | V-08 (18 checks): marker + fresh backup on Site A, temporary restore storage on Site B with Site A's key from the Keychain escrow, restore to 8230 on `vnetadr` link down, marker sha256 from the restored disk (ro loop mount) before boot, agent answers, RTO < 15 min, Site B's own key refused, everything temporary removed. |
 | `lab/verify/v04-check.sh` | V-04 `[hold|overflow|both]`: partition on edge-gw-a (tunnel to edge-gw-b by endpoint address + port, inner Site B prefixes; 15-min safety timer); monitor to-b down < 90 s with alive checks up, Alloy same PID/no OOM, drain after healing, partition log lines delivered. hold (6 min, production queue): Site B `SiteATelemetryStale`, every partition sample delivered late, memory per buffered sample projected to the full queue (< 1 GiB). overflow (6 min, 200-sample test queue, 3-min keepalive): earliest samples delivered, the rest lost after truncation, production queue restored. |
 | `lab/verify/v05-check.sh` | V-05, 10 checks: `/tmp/canary` on each tenant pages `CanaryAuditWatch` and `CanaryYaraHit` under 60 s (measured 5-20 s), paging fields only. |
 | `lab/verify/repo-check.sh` | 35 checks: snapshot and signatures, WAN path, one-way push incl. tampered push, serve side, clients incl. freshness drill. |
@@ -678,6 +679,10 @@ in the lab it is waived for this pre-existing access path. Don't spend work on i
   site-b/audit-sink-b` (the abandoned sink key). Both safe for the operator to remove.
 - Test 3 step 4 on Site B now tests the production `msp_oob` instead of loading and deleting a
   temporary one (which would have removed E-01 routing).
+- DR restore (2026-11-30, card v08-restore): Site B's tenant-A token has `DatastoreReader` on
+  tenant A's namespace (PBS shows `DatastoreBackup` tokens only their own groups); Site A's key
+  comes from escrow per restore (temporary storage `pbs-dr-tenant-a`, removed afterwards).
+  Remote `bash -s` scripts that read a secret: send `read -r k` before the secret line.
 - PBS operator login: `operator@pbs` since 2026-11-30 (pbs-operator); tokens and namespaces
   come with `pbs-keys`.
 
