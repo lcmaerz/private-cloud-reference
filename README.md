@@ -12,10 +12,14 @@ becomes in production, is in [RFC-001 section 11](docs/rfc-001.md#11-lab-scope-a
 
 ## Stack
 
-Proxmox VE 9.3 + Proxmox Backup Server · AlmaLinux 10 guests · OpenTofu (encrypted state, API tokens only)
-+ Ansible (dynamic inventory from a typed OpenTofu contract) · plain in-kernel WireGuard · nftables ·
-step-ca (offline root, one name-constrained intermediate per site) · Grafana Alloy, Loki, Prometheus ·
-HAProxy · self-hosted ntfy + Healthchecks.io dead-man checks. No third-party control plane.
+- **Substrate:** Proxmox VE 9.3 and Proxmox Backup Server; AlmaLinux 10 guests
+- **Provisioning:** OpenTofu (encrypted state, API tokens only) and Ansible (dynamic inventory from a
+  typed OpenTofu contract)
+- **Network and PKI:** plain in-kernel WireGuard, nftables, HAProxy; step-ca with an offline root and one
+  name-constrained intermediate per site
+- **Observability:** Grafana Alloy, Loki, Prometheus; self-hosted ntfy and Healthchecks.io dead-man checks
+
+No third-party control plane.
 
 ## Verified results
 
@@ -40,41 +44,7 @@ missed run pages.
 
 ## Topology
 
-```mermaid
-flowchart TB
-  OP["Operator workstation<br/>keys in Keychain"]
-  NET(("Internet"))
-  subgraph A["Site A · pve-site-a"]
-    EA["edge-gw-a<br/>nftables · forward gate"]
-    PA["Platform 101<br/>ca-a · mirror · telemetry gateway"]
-    DA["DMZ 102<br/>SNI proxy"]
-    TA["Tenant A 110 · C3"]
-    TB["Tenant B 120 · C2"]
-  end
-  subgraph B["Site B · pve-site-b"]
-    EB["edge-gw-b"]
-    PB["Platform 201<br/>ca-b · Loki · Prometheus"]
-    DB["DMZ 202<br/>DR proxy"]
-    DR["DR 210 / 220<br/>restored on failover"]
-    HP["Host plane vmbr91<br/>PBS · audit sink"]
-  end
-  subgraph T["Third location"]
-    NT["ntfy · dead-man"]
-  end
-  OP -. "Plane 1 · wg-oob · hosts only" .-> A
-  OP -. "Plane 1 · wg-oob" .-> B
-  OP -- "Plane 2 · wg0" --> EA
-  OP -- "Plane 2 · wg0" --> EB
-  EA <-- "Plane 3 · wg0 · per-flow /32" --> EB
-  NET -- "443" --> EA --> DA --> TA
-  DA --> TB
-  NET -- "443 (DR)" --> EB --> DB --> DR
-  EA --- PA
-  EB --- PB
-  A -. "backups · host journals" .-> HP
-  PB -- "pages · dead-man" --> NT
-  PA -. "dead-man" .-> NT
-```
+![Topology: two sites side by side; the operator reaches the hypervisors over wg-oob and the edge gateways over wg0; public 443 enters each edge gateway; Site A's hypervisor sends backups and journals to Site B's host plane; both sites report to a dead-man monitor in a third location](docs/topology.svg)
 
 Planes: hypervisor management (`wg-oob`, operator only), guest administration and inter-site traffic
 (`wg0` on the edge gateways), and the Site B host plane (`vmbr91`: backups and the off-host audit copy).
