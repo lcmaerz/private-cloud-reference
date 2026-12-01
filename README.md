@@ -23,7 +23,7 @@ Every number below comes from a drill run against the lab; the drills live in `l
 
 | Drill | Control | Result |
 | --- | --- | --- |
-| V-01/V-02 | Tenant egress and cross-tenant isolation, two layers tested separately | 41 checks pass: hypervisor layer stops the tenant before the gateway (zero frames), gateway layer counts every drop |
+| V-01/V-02 | Tenant egress and cross-tenant isolation, two layers tested separately | Isolation and fail-closed drills pass: hypervisor layer stops the tenant before the gateway (zero frames), gateway layer counts every drop |
 | V-03 | PII scrubbing and write-only log access | C3 keeps 5 allowlisted fields; 11 RE2 patterns, 134-check corpus with negatives and mutants |
 | V-04 | WAN partition between the sites | Dead-man reports the partition after 46-50 s (target < 90 s); the buffered backlog is delivered after healing |
 | V-05 | Detection pipeline canary | auditd and yara canaries page in 5-20 s (target < 60 s) |
@@ -33,7 +33,7 @@ Every number below comes from a drill run against the lab; the drills live in `l
 | V-09 | Public ingress, TLS passthrough for C3 | 41 checks from the internet: the tenant's key exists only on the tenant VM |
 | V-10 | Operator-triggered DNS failover to Site B | Both tenants restored and serving through Site B in 108 s |
 
-The lab findings (RFC section 9) record every place where the lab disproved the design, and what
+The lab findings ([RFC section 9](docs/rfc-001.md#9-lab-findings-and-resolutions)) record every place where the lab disproved the design, and what
 changed. 20 suites run daily and 15 weekly from a scheduler; each run is signed and appended to a
 hash-chained manifest on the off-host audit sink (altering an earlier entry breaks every later one), and a
 missed run pages.
@@ -71,8 +71,9 @@ flowchart LR
   NET -- "443 (DR)" --> EB --> DB --> DR
   EA --- PA
   EB --- PB
-  A -. "backups · sealed journals" .-> HP
-  PB -- "pages" --> NT
+  A -. "backups · host journals" .-> HP
+  PB -- "pages · dead-man" --> NT
+  PA -. "dead-man" .-> NT
 ```
 
 Planes: hypervisor management (`wg-oob`, operator only), guest administration and inter-site traffic
@@ -88,7 +89,7 @@ not a certification or legal opinion.
 | --- | --- | --- |
 | DORA Art. 11 | ICT response and recovery | V-07 gateway rebuild, V-10 site failover, V-04 partition behaviour |
 | DORA Art. 12 | Backup, restoration, recovery | Per-tenant PBS namespaces with client-side keys in offline escrow; V-08, V-10 |
-| DORA Art. 16 | Simplified ICT risk management framework | Invariants, risk ledger and findings (RFC sections 2, 8, 9); graduation table (section 11) |
+| DORA Art. 6, 16 | ICT risk management framework (Art. 16: simplified) | Invariants, risk ledger and findings (RFC sections 2, 8, 9); graduation table (section 11) |
 | DORA Art. 25 | Testing of ICT tools and systems | Scheduled drills with signed, hash-chained evidence (daily and weekly) |
 | DORA Art. 28, 30 | ICT third-party risk, contract provisions | No third-party control plane (INV-04); register entries for Healthchecks.io, deSEC, Let's Encrypt |
 | FINMA Circ. 2018/3 | Outsourcing | Same-jurisdiction sites for C3/C4 data (ASM-07); evidence an auditor can verify independently |
@@ -127,4 +128,4 @@ stages in order.
 
 ## License
 
-Apache License 2.0.
+[Apache License 2.0](LICENSE).
