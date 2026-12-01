@@ -27,7 +27,7 @@ Every number below comes from a drill run against the lab; the drills live in `l
 
 | Drill | Control | Result |
 | --- | --- | --- |
-| V-01/V-02 | Tenant egress and cross-tenant isolation, two layers tested separately | Isolation and fail-closed drills pass: hypervisor layer stops the tenant before the gateway (zero frames), gateway layer counts every drop |
+| V‑01/⁠V‑02 | Tenant egress and cross-tenant isolation, two layers tested separately | Isolation and fail-closed drills pass: hypervisor layer stops the tenant before the gateway (zero frames), gateway layer counts every drop |
 | V-03 | PII scrubbing and write-only log access | C3 keeps 5 allowlisted fields; 11 RE2 patterns, 134-check corpus with negatives and mutants |
 | V-04 | WAN partition between the sites | Dead-man reports the partition after 46-50 s (target < 90 s); the buffered backlog is delivered after healing |
 | V-05 | Detection pipeline canary | auditd and yara canaries page in 5-20 s (target < 60 s) |
