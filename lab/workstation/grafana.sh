@@ -13,9 +13,9 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 service=cloud-ref-grafana
-account=admin
+account="admin"
 port=${GRAFANA_LOCAL_PORT:-3000}
 
 if ! security find-generic-password -s "$service" -a "$account" >/dev/null 2>&1; then

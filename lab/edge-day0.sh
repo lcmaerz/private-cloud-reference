@@ -24,7 +24,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 if [ "${2:-}" = "--close" ]; then
   # Over wg0 (inventory address), without DAY0_SSH_SOURCE: the eth0 SSH rule disappears.
   DAY0_SSH_SOURCE="" exec ansible-playbook playbooks/bootstrap-edge.yml -l "$host"

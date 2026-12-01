@@ -70,6 +70,7 @@ print("yes" if (d.get(sys.argv[1]) or {}).get("SDN.Use") else "no")' "$1"
 
 echo "==> sdn check for $site ($host_ip)"
 
+# shellcheck disable=SC2087 # expanded here on purpose; the escaped \$ parts run on the host
 host=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "${sudo}bash -s" 2>/dev/null <<EOF
 b=vmbr90
 echo "vlan_aware=\$(ip -d link show \$b 2>/dev/null | grep -q 'vlan_filtering 1' && echo yes || echo no)"

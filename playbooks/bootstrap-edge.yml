@@ -148,7 +148,7 @@
           {% endif %}
       register: wg0_conf
 
-    - name: Is wg0 up already?
+    - name: Is wg0 up already?  # noqa: command-instead-of-module (a read-only is-active query; the systemd module would act)
       ansible.builtin.command: systemctl is-active wg-quick@wg0
       register: wg0_active
       changed_when: false

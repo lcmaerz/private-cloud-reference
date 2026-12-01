@@ -20,7 +20,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 h=${1:-edge-gw-a}
 case "$h" in
   edge-gw-a|ca-a) s=a; caip=10.90.101.12 ;;

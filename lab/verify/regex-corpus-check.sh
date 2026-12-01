@@ -17,7 +17,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 command -v go >/dev/null 2>&1 || { echo "go not found (brew install go)" >&2; exit 1; }
 P=config/scrub/patterns.json
 C=config/scrub/corpus.json

@@ -417,8 +417,7 @@ FW
   systemctl restart proxmox-firewall
 
   # Actual state, not unit state.
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     nft list tables 2>/dev/null | grep -q 'proxmox-firewall' && break
     sleep 1
   done
@@ -975,8 +974,7 @@ ensure_hp_vm() { # vmid name ip mem cores disk extra image
     qm start "$vmid"
     log OK "VM $vmid $name started"
   fi
-  local i
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     echo true | hp_ssh "$ip" >/dev/null 2>&1 && return 0
     sleep 5
   done
@@ -2076,7 +2074,8 @@ CONF
     install -m 0644 "$tmp" /etc/systemd/system/prometheus-node-exporter.service.d/cloud-ref.conf; systemctl daemon-reload; changed=1
   fi
   if [[ "$(cat /etc/default/prometheus-node-exporter 2>/dev/null)" != "$want" ]]; then printf '%s\n' "$want" > /etc/default/prometheus-node-exporter; changed=1; fi
-  hm_textfile_script $(hm_units) > "$tmp"
+  local units; mapfile -t units < <(hm_units)
+  hm_textfile_script "${units[@]}" > "$tmp"
   if ! cmp -s "$tmp" /usr/local/sbin/cloud-ref-host-metrics 2>/dev/null; then install -m 0755 "$tmp" /usr/local/sbin/cloud-ref-host-metrics; log OK "textfile script"; fi
   printf '# Managed by bootstrap-pve-host.sh (stage host-metrics)\n[Unit]\nDescription=cloud-ref: PVE status for the node exporter\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/cloud-ref-host-metrics\n' > "$tmp"
   cmp -s "$tmp" /etc/systemd/system/cloud-ref-host-metrics.service 2>/dev/null || { install -m 0644 "$tmp" /etc/systemd/system/cloud-ref-host-metrics.service; systemctl daemon-reload; }
@@ -2088,8 +2087,8 @@ CONF
   systemctl enable prometheus-node-exporter >/dev/null 2>&1
   if (( changed )) || ! systemctl is-active --quiet prometheus-node-exporter; then systemctl restart prometheus-node-exporter; fi
   # Read the page first: with pipefail, `curl | grep -q` fails whenever grep stops early (SIGPIPE).
-  local i page=""
-  for i in $(seq 1 20); do page=$(curl -fs "http://$addr:$HM_PORT/metrics" || true); [[ "$page" == *cloud_ref_pve_info* ]] && break; sleep 1; done
+  local page=""
+  for _ in $(seq 1 20); do page=$(curl -fs "http://$addr:$HM_PORT/metrics" || true); [[ "$page" == *cloud_ref_pve_info* ]] && break; sleep 1; done
   [[ "$page" == *cloud_ref_pve_info* ]] || die "node exporter does not answer on $addr:$HM_PORT"
   [[ "$(ss -Hltn "sport = :$HM_PORT" | awk '{print $4}' | sort -u)" == "$addr:$HM_PORT" ]] || die "node exporter listens elsewhere than $addr:$HM_PORT"
   log OK "node exporter on $addr:$HM_PORT only, PVE textfile every minute"

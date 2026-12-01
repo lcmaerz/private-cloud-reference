@@ -38,7 +38,7 @@
         key: repo_clients
       changed_when: false
 
-    - name: Installed package names
+    - name: Installed package names  # noqa: command-instead-of-module (rpm -qa lists names; no module does)
       ansible.builtin.command: rpm -qa --qf '%{NAME}\n'
       register: installed
       changed_when: false

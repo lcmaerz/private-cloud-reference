@@ -34,7 +34,7 @@
           {{ ('app-b' if cloud_ref.site == 'a' else 'app-b-site-b') if cloud_ref.role == 'dmz_proxy'
              else ('app-a' if cloud_ref.tenant == 'a' else '') }}
       tags: [always]
-    - name: INGRESS_DOMAIN is set
+    - name: INGRESS_DOMAIN is set  # noqa: run-once[task] (linear strategy only; one assert for all hosts)
       ansible.builtin.assert:
         that: ingress_domain | length > 0 and '<' not in ingress_domain
         fail_msg: set INGRESS_DOMAIN in .env

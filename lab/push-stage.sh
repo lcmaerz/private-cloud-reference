@@ -29,6 +29,7 @@ set -a
 . "$repo/.env"
 set +a
 
+# shellcheck disable=SC2034 # VM_STORAGE and PROBE_VMID are passed on by name (loop below)
 case "$site" in
   site-a) target=${SITE_A_SSH:-}; var=SITE_A_SSH; oob_ip=10.90.253.1
           port=${SITE_A_WG_OOB_PORT:-51821}; port_var=SITE_A_WG_OOB_PORT

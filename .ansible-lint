@@ -1,0 +1,16 @@
+# ansible-lint configuration (CI: .github/workflows/ci.yml).
+# Skipped, style only:
+#   name[casing]     task names start with lower-case tool names on purpose (wg0, nftables, ntfy)
+#   name[template]   names carry the certificate file first ("{{ cert.file }}: revoke ...")
+#   yaml[line-length] long lines are Jinja expressions and shell commands kept on one line
+skip_list:
+  - name[casing]
+  - name[template]
+  - yaml[line-length]
+# Reported, not failing, until each task is reviewed and re-run against the lab:
+#   risky-shell-pipe  a blanket `set -o pipefail` breaks `... | grep -q` pipelines (SIGPIPE), so
+#                     every task needs its own judgement
+#   no-handler        some plays must restart a service before the next check, not at the end
+warn_list:
+  - risky-shell-pipe
+  - no-handler

@@ -1,0 +1,13 @@
+# gitleaks: the default rules, plus two exact strings that are public by design.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "AlmaLinux 10 public signing key fingerprint, pinned in the template stage"
+regexTarget = "match"
+regexes = ['''ALMA_KEY_FPR="EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572"''']
+
+[[allowlists]]
+description = "Fake JWT in the PII redaction corpus (payload: the Visa test card number; signature: 'sig')"
+regexTarget = "match"
+regexes = ['''token=eyJhbGciOiJFUzI1NiJ9\.eyJzdWIiOiI0MTExMTExMTExMTExMTExIn0\.c2ln''']

@@ -20,8 +20,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
-  site-a) site=site-a; oob=10.90.253.1 ;;
-  site-b) site=site-b; oob=10.90.253.2 ;;
+  site-a) site="site-a"; oob=10.90.253.1 ;;
+  site-b) site="site-b"; oob=10.90.253.2 ;;
   *) echo "usage: $0 site-a|site-b" >&2; exit 2 ;;
 esac
 set -a

@@ -19,7 +19,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
@@ -65,9 +65,15 @@ for t in pve-site-a:pve_host:a pve-site-b:pve_host:b pbs-b:pbs:b audit-sink-b:au
   record "prom.$n.up" "role=$r,site=$s,source=platform 1" "$(pq "max by (role, site, source) (up{instance=\"$n\"})")"
 done
 for h in pve-site-a pve-site-b; do
-  record "prom.$h.pve_status" "guests info storage wg" "$(pq "count by (__name__) ({instance=\"$h\", __name__=~\"cloud_ref_pve_info|cloud_ref_pve_guests|cloud_ref_pve_storage_bytes|cloud_ref_wg_handshake_age_seconds\"})" | sed -E 's/^__name__=cloud_ref_(pve_)?([a-z]+).*/\2/' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+  # The query goes into a variable: bash 3.2 brace-expands "{a, b}" in a "$(... \"...\" ...)"
+  # argument (F-71).
+  q="count by (__name__) ({instance=\"$h\", __name__=~\"cloud_ref_pve_info|cloud_ref_pve_guests|cloud_ref_pve_storage_bytes|cloud_ref_wg_handshake_age_seconds\"})"
+  record "prom.$h.pve_status" "guests info storage wg" "$(pq "$q" | sed -E 's/^__name__=cloud_ref_(pve_)?([a-z]+).*/\2/' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
   # A label-less result is " value": the value is the last field.
-  record "prom.$h.wg_metrics_handshake_fresh" yes "$(pq "max(cloud_ref_wg_handshake_age_seconds{instance=\"$h\", iface=\"wg-metrics\"})" | awk '{print ($NF >= 0 && $NF < 180) ? "yes" : "no (" $NF " s)"}')"
+  # The query goes into a variable: bash 3.2 brace-expands "{a, b}" in a "$(... \"...\" ...)"
+  # argument (F-71).
+  q="max(cloud_ref_wg_handshake_age_seconds{instance=\"$h\", iface=\"wg-metrics\"})"
+  record "prom.$h.wg_metrics_handshake_fresh" yes "$(pq "$q" | awk '{print ($NF >= 0 && $NF < 180) ? "yes" : "no (" $NF " s)"}')"
 done
 record "prom.pbs-b.datastore" "total used" "$(pq 'cloud_ref_pbs_datastore_bytes{instance="pbs-b"}' | sed -n 's/.*kind=\([a-z]*\),.*/\1/p' | sort | tr '\n' ' ' | sed 's/ $//')"
 record "prom.audit-sink-b.both_hosts_uploading" yes "$(pq 'cloud_ref_audit_last_write_age_seconds' | awk '$2 < 600 {n++} END {print (n >= 2) ? "yes" : "no (" n+0 ")"}')"

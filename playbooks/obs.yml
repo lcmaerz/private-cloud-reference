@@ -347,7 +347,7 @@
       ansible.builtin.meta: flush_handlers
       tags: [ntfy-pin]
 
-    - name: ntfy health over the pinned certificate
+    - name: ntfy health over the pinned certificate  # noqa: command-instead-of-module (curl --resolve with the pinned CA; uri cannot pin the address)
       ansible.builtin.command: >-
         curl -fsS -m 15 -o /dev/null --proto =https --cacert /etc/cloud-ref/ntfy/ca.crt
         --resolve {{ ntfy_host }}:{{ ntfy_port }}:{{ ntfy_ips[0] }} https://{{ ntfy_host }}:{{ ntfy_port }}/v1/health
@@ -1085,4 +1085,3 @@
       ansible.builtin.systemd_service:
         name: alloy
         state: restarted
-

@@ -18,7 +18,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
@@ -71,8 +71,10 @@ storages_active() { # site -> "pbs-x=active ..." on that site's host
   ssh -o BatchMode=yes "$t" "${s}pvesm status 2>/dev/null | awk '\$1 ~ /^pbs-/ {print \$1 \"=\" \$3}' | sort | tr '\n' ' '" 2>/dev/null | sed 's/ $//'
 }
 rotate_and_deliver() { # label env -> runs pbs-rotate with env, then pbs-keys.sh for both sites
-  local label=$1 envs=$2 site t old
+  local label=$1 envs=$2 site t
   echo "--> pbs-rotate ($label)"
+  # The old secrets go into old_<site>_<tenant> variables, read back by name below.
+  # shellcheck disable=SC2034
   for pair in $TOKENS; do site=${pair%:*}; t=${pair#*:}; eval "old_${site//-/_}_${t//-/_}=\$(security find-generic-password -s cloud-ref-pbs -a $site/$t -w 2>/dev/null)"; done
   env $envs "$repo/lab/push-stage.sh" site-b pbs-rotate 2>&1 | grep -E '^\[(OK|INFO|FAIL)\]' | sed 's/^/    /'
 }
@@ -93,18 +95,20 @@ done
 record "expiring.alert_matches_tenant_b" yes "$([ -n "$st" ] && echo yes || echo no)"
 record "expiring.only_tenant_b" 1 "$(pq 'count(ALERTS{alertname="TokenExpiring"})' | awk '{print $NF}')"
 rotate_and_deliver "threshold 14 days" ""
+# shellcheck disable=SC2154 # old_* are set by name in rotate_and_deliver
 record "due.tenant_b_old_secret_refused" 401 "$(code site-a tenant-b "$old_site_a_tenant_b")"
 record "due.tenant_a_secret_still_valid" 200 "$(code site-a tenant-a)"
 echo "--> pbs-keys.sh site-a"
 "$repo/lab/workstation/pbs-keys.sh" site-a >/dev/null 2>&1; record "due.pbs_keys_site_a" 0 "$?"
 record "due.tenant_b_new_secret_ok" 200 "$(code site-a tenant-b)"
 record "due.tenant_b_fresh_expiry" yes "$(d=$(expiry_days site-a tenant-b); [ "${d:-0}" -ge 85 ] && echo yes || echo "no ($d)")"
+# shellcheck disable=SC2154 # old_* are set by name in rotate_and_deliver
 record "due.others_kept" "yes yes" "$(echo "$( [ "$(security find-generic-password -s cloud-ref-pbs -a site-a/tenant-a -w)" = "$old_site_a_tenant_a" ] && echo yes || echo no) $( [ "$(security find-generic-password -s cloud-ref-pbs -a site-b/tenant-a -w)" = "$old_site_b_tenant_a" ] && echo yes || echo no)")"
 record "due.storages_site_a_active" "pbs-tenant-a=active pbs-tenant-b=active" "$(storages_active site-a)"
 
 echo "==> 3. Forced rotation of all three"
 rotate_and_deliver "ROTATE_FORCE=1" "ROTATE_FORCE=1"
-for pair in $TOKENS; do v=old_${pair%:*}_${pair#*:}; v=${v//-/_}; eval "o=\$$v"; record "force.${pair}.old_refused" 401 "$(code ${pair%:*} ${pair#*:} "$o")"; done
+for pair in $TOKENS; do v=old_${pair%:*}_${pair#*:}; v=${v//-/_}; o=${!v}; record "force.${pair}.old_refused" 401 "$(code ${pair%:*} ${pair#*:} "$o")"; done
 echo "--> pbs-keys.sh site-a, site-b"
 "$repo/lab/workstation/pbs-keys.sh" site-a >/dev/null 2>&1; record "force.pbs_keys_site_a" 0 "$?"
 "$repo/lab/workstation/pbs-keys.sh" site-b >/dev/null 2>&1; record "force.pbs_keys_site_b" 0 "$?"

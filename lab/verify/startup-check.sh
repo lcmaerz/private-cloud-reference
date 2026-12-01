@@ -19,7 +19,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
-  site-a) gw=edge-gw-a; gw_wg0=10.90.254.1; tenant=tenant-a-app-01; vlan=110
+  site-a) gw="edge-gw-a"; gw_wg0=10.90.254.1; tenant="tenant-a-app-01"; vlan=110
           edge_vmid=8101; tenant_vmid=8121; probe_vmid=8150 ;;
   *) echo "usage: $0 site-a" >&2; exit 2 ;;
 esac
@@ -28,7 +28,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 kit="$edge_vmid,$tenant_vmid"
 
 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)

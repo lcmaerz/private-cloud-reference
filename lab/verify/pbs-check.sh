@@ -25,7 +25,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 asudo="sudo -n "; [ "${SITE_A_SSH%@*}" = root ] && asudo=""
 bsudo="sudo -n "; [ "${SITE_B_SSH%@*}" = root ] && bsudo=""
 ash() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$SITE_A_SSH" "${asudo}bash -s"; }

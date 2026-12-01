@@ -26,7 +26,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 phases=${1:-both}
 [ "$phases" = both ] && phases="hold overflow"
 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)

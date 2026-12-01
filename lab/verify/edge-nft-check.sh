@@ -14,13 +14,13 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
-  site-a) gw=edge-gw-a; tenant=tenant-a-app-01; vlans="101 110 120"; tvlan=110 ;;
+  site-a) gw="edge-gw-a"; tenant="tenant-a-app-01"; vlans="101 110 120"; tvlan=110 ;;
   # No tenant VM on Site B yet (tenant-a-dr-01 is v0.2): gateway half only.
   site-b) gw=edge-gw-b; tenant=""; vlans="201 210"; tvlan=210 ;;
   *) echo "usage: $0 site-a|site-b" >&2; exit 2 ;;
 esac
 site=$1
-cd "$repo"
+cd "$repo" || exit 1
 
 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -101,7 +101,8 @@ record tenant.ntp_on_gateway answers "$(val "$t" ntp)"
 fi
 
 # Plane 3: the other site's gateway answers on wg0 (liveness only; nothing is forwarded).
-peer=$(case $gw in edge-gw-a) echo 10.90.254.2 ;; *) echo 10.90.254.1 ;; esac)
+# bash 3.2 cannot parse a case inside $( ).
+peer=10.90.254.1; [ "$gw" = edge-gw-a ] && peer=10.90.254.2
 p=$(on "$gw" "echo inter_site=\$(ping -c3 -W2 $peer >/dev/null 2>&1 && echo answers || echo silent)")
 record gw.inter_site_wg0_peer answers "$(val "$p" inter_site)"
 

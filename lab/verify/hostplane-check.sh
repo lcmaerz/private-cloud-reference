@@ -26,7 +26,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 asudo="sudo -n "; [ "${SITE_A_SSH%@*}" = root ] && asudo=""
 bsudo="sudo -n "; [ "${SITE_B_SSH%@*}" = root ] && bsudo=""
 ash() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$SITE_A_SSH" "${asudo}bash -s"; }
@@ -85,9 +85,9 @@ record host.acng_only_on_vmbr91 "10.90.252.1:3142" "$(val "$h" acng_listen)"
 record host.acng_serves_debian 200 "$(val "$h" acng_debian)"
 record host.acng_serves_debian_security 200 "$(val "$h" acng_security)"
 record host.acng_serves_pbs 200 "$(val "$h" acng_pbs)"
-record host.acng_refuses_ubuntu yes "$(case "$(val "$h" acng_ubuntu)" in 2*|3*) echo "no ($(val "$h" acng_ubuntu))" ;; *) echo yes ;; esac)"
-record host.acng_refuses_pve_repo yes "$(case "$(val "$h" acng_pve)" in 2*|3*) echo "no ($(val "$h" acng_pve))" ;; *) echo yes ;; esac)"
-record host.acng_refuses_other_sites yes "$(case "$(val "$h" acng_other)" in 2*|3*) echo "no ($(val "$h" acng_other))" ;; *) echo yes ;; esac)"
+record host.acng_refuses_ubuntu yes "$(case "$(val "$h" acng_ubuntu)" in (2*|3*) echo "no ($(val "$h" acng_ubuntu))" ;; (*) echo yes ;; esac)"
+record host.acng_refuses_pve_repo yes "$(case "$(val "$h" acng_pve)" in (2*|3*) echo "no ($(val "$h" acng_pve))" ;; (*) echo yes ;; esac)"
+record host.acng_refuses_other_sites yes "$(case "$(val "$h" acng_other)" in (2*|3*) echo "no ($(val "$h" acng_other))" ;; (*) echo yes ;; esac)"
 record host.chrony_serves_vmbr91 1 "$(val "$h" chrony_allow)"
 record host.msp_oob_loaded loaded "$(val "$h" msp_oob)"
 record host.forwarding_wg_oob_vmbr91 11 "$(val "$h" fwd)"

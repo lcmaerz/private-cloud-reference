@@ -24,8 +24,8 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 case "${1:-}" in
-  site-a) host_ip=10.90.253.1; gw=edge-gw-a; gw_wg0=10.90.254.1; tenant=tenant-a-app-01; t_ip=10.90.110.21
-          probe=probe-a-110; p_ip=10.90.110.250; probe_vmid=8150; vlan=110; vnet=vnetta ;;
+  site-a) host_ip=10.90.253.1; gw="edge-gw-a"; gw_wg0=10.90.254.1; tenant="tenant-a-app-01"; t_ip=10.90.110.21
+          probe="probe-a-110"; p_ip=10.90.110.250; probe_vmid=8150; vlan=110; vnet=vnetta ;;
   *) echo "usage: $0 site-a isolation" >&2; exit 2 ;;
 esac
 site=$1
@@ -34,7 +34,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 host_pub=${SITE_A_WG_ENDPOINT%:*}   # a public address that is not edge-gw-a's own
 api="https://$host_ip:8006/api2/json"
 tmpd=$(mktemp -d)
@@ -228,7 +228,7 @@ echo cleaned=\$(ip -4 -o addr show dev eth0 | grep -c 10.90.$vlan.99)")
   # ACPI shutdown, hard stop only after 90 s (see test-1.sh).
   record step6.probe_stop 200 "$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST -H @"$hdr" \
     --data-urlencode timeout=90 --data-urlencode forceStop=1 "$api/nodes/$node/qemu/$probe_vmid/status/shutdown")"
-  i=0; st=?
+  i=0; st="?"
   while [ $i -lt 60 ]; do st=$(pstatus); [ "$st" = stopped ] && break; sleep 3; i=$((i + 1)); done
   record step6.probe_stopped_again stopped "$st"
   rm -f "$hdr"
@@ -453,7 +453,7 @@ EOF
   record step7.end.ip_forward 1 "$(val "$s7" ip_forward)"
   cl=$(echo 'nft -c -f /etc/nftables/msp-edge.nft && systemctl stop cloud-ref-t2-safety.timer 2>/dev/null; nft -c -f /etc/nftables/msp-edge.nft && rm -f /root/msp-edge.nft.t2bak && echo clean' | gwsh 2>/dev/null)
   record step7.end.ruleset_file_valid_backup_removed clean "$cl"
-  i=0; st=?
+  i=0; st="?"
   while [ $i -lt 40 ]; do
     st=$(curl -sk -m 8 -H @"$hdr" "$api/nodes/$node/qemu/$probe_vmid/status/current" | python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("data") or {}).get("status","?"))')
     [ "$st" = stopped ] && break; sleep 3; i=$((i + 1))
@@ -491,6 +491,7 @@ first_boot() {
     cur=$(mac)
     record "$p.new_vm_instance" yes "$([ -n "$cur" ] && [ "$cur" != "$prev" ] && echo yes || echo "no ($cur)")"
     prev=$cur
+    # shellcheck disable=SC2087 # expanded here on purpose; the escaped \$ parts run on the host
     h=$(ssh -o BatchMode=yes "${SITE_A_SSH}" "sudo -n bash -s" 2>/dev/null <<EOF
 echo status=\$(qm status $vmid | awk '{print \$2}')
 f=/etc/pve/firewall/$vmid.fw
@@ -527,7 +528,7 @@ s.sendto(q, (\"10.90.$vlan.1\", 53))
 try: r = s.recv(512); print(socket.inet_ntoa(r[-4:]))
 except socket.timeout: print(\"timeout\")')
 echo wan=\$(curl -s -m4 -o /dev/null https://1.1.1.1 && echo open || echo blocked)")
-      record "$p.cloud_init" done "$(val "$r" ci)"
+      record "$p.cloud_init" "done" "$(val "$r" ci)"
       record "$p.address" "$t_ip/24" "$(val "$r" addr)"
       record "$p.nm_keyfile_written" 1 "$(val "$r" keyfile)"
       record "$p.single_boot" 1 "$(val "$r" boots)"

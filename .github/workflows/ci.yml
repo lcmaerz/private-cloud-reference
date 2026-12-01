@@ -1,0 +1,58 @@
+# Static checks on every push and pull request. Nothing here reaches the lab: no secrets, no
+# .env, no provider credentials (OpenTofu validates without them).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  opentofu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.13.10
+      - name: fmt
+        run: tofu fmt -check -recursive tofu
+      - name: init (no backend, lock file read-only)
+        run: tofu -chdir=tofu init -backend=false -lockfile=readonly -input=false
+      - name: validate
+        run: tofu -chdir=tofu validate
+
+  shellcheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (warnings and errors)
+        run: |
+          shellcheck --version
+          git ls-files '*.sh' | xargs shellcheck --severity=warning
+
+  ansible-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: ansible-lint
+        run: |
+          pip install --quiet "ansible-core==2.22.0" "ansible-lint==26.11.1"
+          ansible-galaxy collection install ansible.posix
+          ansible-lint playbooks/
+
+  gitleaks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

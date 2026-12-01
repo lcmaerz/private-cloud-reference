@@ -23,7 +23,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 cadence=${1:-}
 case "$cadence" in daily|weekly) ;; *) echo "usage: $0 daily|weekly [--no-upload]" >&2; exit 2 ;; esac
 upload=1; [ "${2:-}" = --no-upload ] && upload=0
@@ -75,8 +75,10 @@ else
     marker="$run/.start-$name"; touch "$marker"; sleep 1
     t0=$(date +%s)
     printf '  %-26s ' "$name"
+    # Stock macOS bash 3.2 (/bin/bash), whatever PATH says: the runner proves the scripts' bash 3.2
+    # rule (F-69: Homebrew's bash 5 first in PATH hid three scripts bash 3.2 cannot parse).
     # shellcheck disable=SC2086
-    $cmd > "$run/logs/$name.log" 2>&1 </dev/null; rc=$?
+    /bin/bash $cmd > "$run/logs/$name.log" 2>&1 </dev/null; rc=$?
     secs=$(( $(date +%s) - t0 ))
     # Reports this suite wrote (written after its start marker).
     find "$repo/evidence" -maxdepth 1 -name '*.json' -newer "$marker" -exec cp {} "$run/reports/" \;

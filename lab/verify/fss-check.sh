@@ -10,13 +10,14 @@
 #  1. each host's journal is rotated (journald's own client request: a new sealed file starts,
 #     the old one closes); every closed sealed file is either clean or shows exactly the repeated
 #     final epoch;
-#  2. a copy of a closed sealed file with one byte flipped in its middle is rejected by the same
-#     rule (tampering is not mistaken for the rotation artefact); the copy is removed.
+#  2. a copy of a closed sealed file with one byte flipped in a log message's text (sealed data)
+#     is rejected by the same rule (tampering is not mistaken for the rotation artefact); the copy
+#     is removed.
 # Writes evidence/fss-<timestamp>.json (local, gitignored). Bash 3.2.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
@@ -67,13 +68,23 @@ for f in "$d"/system@*.journal; do
   printf '%s\n' "$hdr" | grep -q '^State: ARCHIVED' || continue
   echo "closed $(classify "$f")"
 done
-# Tamper drill on a copy of the newest closed sealed file: one byte flipped at 50 %.
+# Tamper drill on a copy of the newest closed sealed file.
 src=$(for f in $(ls -t "$d"/system@*.journal); do journalctl --header --file "$f" 2>/dev/null | grep -q 'Compatible flags:.*SEALED' && { echo "$f"; break; }; done)
 w=$(mktemp -d /root/cloud-ref-fss-drill.XXXXXX); c="$w/$(basename "$src")"
 cp --preserve=all "$src" "$c"
+# The flip goes into sealed data: the text of a MESSAGE= field past the middle of the file. A flip
+# at a fixed offset can land in alignment padding or in fields journald leaves out of the seal
+# (hash-chain pointers), and then proves nothing (F-72).
 python3 - "$c" <<'PY'
 import os, sys
-p = sys.argv[1]; n = os.path.getsize(p); off = n // 2
+p = sys.argv[1]
+d = open(p, "rb").read()
+i = d.find(b"MESSAGE=", len(d) // 2)
+if i < 0:
+    i = d.find(b"MESSAGE=")
+if i < 0:
+    sys.exit("no uncompressed MESSAGE= field to tamper with")
+off = i + len(b"MESSAGE=") + 2
 with open(p, "r+b") as f:
     f.seek(off); b = f.read(1); f.seek(off); f.write(bytes([b[0] ^ 0x5a]))
 PY

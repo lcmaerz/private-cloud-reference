@@ -28,9 +28,9 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
-eval "target=\${$ssh_var:-}"
-eval "ep=\${$ep_var:-}"
+cd "$repo" || exit 1
+target=${!ssh_var:-}
+ep=${!ep_var:-}
 sudo="sudo -n "
 [ "${target%@*}" = "root" ] && sudo=""
 hsh() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "${sudo}bash -s -- $*"; }
@@ -193,8 +193,8 @@ fi
 t0=$(val "$(tables)" tables)
 echo "systemctl restart proxmox-firewall; sleep 6" | hsh >/dev/null 2>&1
 t1=$(val "$(tables)" tables)
-record step4.after_pf_restart.proxmox_firewall_table present "$(case "$t1" in *inet/proxmox-firewall*) echo present ;; *) echo missing ;; esac)"
-record step4.after_pf_restart.msp_oob_table present "$(case "$t1" in *inet/msp_oob*) echo present ;; *) echo missing ;; esac)"
+record step4.after_pf_restart.proxmox_firewall_table present "$(case "$t1" in (*inet/proxmox-firewall*) echo present ;; (*) echo missing ;; esac)"
+record step4.after_pf_restart.msp_oob_table present "$(case "$t1" in (*inet/msp_oob*) echo present ;; (*) echo missing ;; esac)"
 record step4.tables_unchanged_by_restart "$t0" "$t1"
 step1 step4.after_pf_restart.step1
 step2 step4.after_pf_restart.step2

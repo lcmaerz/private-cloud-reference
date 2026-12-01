@@ -17,7 +17,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cd "$repo"
+cd "$repo" || exit 1
 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p evidence
@@ -52,7 +52,11 @@ echo secret_keys=$(gpg --batch --list-secret-keys --with-colons 2>/dev/null | gr
 echo timer=$(systemctl is-active cloud-ref-repo-sync.timer)
 echo https=$(curl -s -m10 -o /dev/null -w %{http_code} https://repo.almalinux.org/almalinux/10/BaseOS/x86_64/os/repodata/repomd.xml)
 echo http=$(curl -s -m6 -o /dev/null -w %{http_code} http://repo.almalinux.org/ || true)')
-record sync.snapshot_staging "$(date -u +%F)" "$(val "$s" staging)"
+# Staging is today's snapshot once the 03:00 sync ran; before 04:00 UTC yesterday's still counts.
+st=$(val "$s" staging); today=$(date -u +%F); yday=$(date -u -v-1d +%F)
+ok="no ($st)"; [ "$st" = "$today" ] && ok=yes
+[ "$st" = "$yday" ] && [ "$(date -u +%H)" -lt 4 ] && ok=yes
+record sync.snapshot_staging_current yes "$ok"
 record sync.prod_set yes "$([ -n "$(val "$s" prod)" ] && echo yes || echo no)"
 record sync.packages_present yes "$([ "$(val "$s" pkgs)" -gt 100 ] 2>/dev/null && echo yes || echo "no ($(val "$s" pkgs))")"
 record sync.all_packages_signed 0 "$(val "$s" unsigned)"
@@ -90,13 +94,15 @@ echo listing=$(curl -s -o /dev/null -w %{http_code} http://10.90.101.11/prod/alm
 record serve.no_internet blocked "$(val "$w" internet)"
 record serve.get_metadata 200 "$(val "$w" get)"
 record serve.post_refused 403 "$(val "$w" post)"
-record serve.no_directory_listing yes "$(case "$(val "$w" listing)" in 403|404) echo yes ;; *) echo "no ($(val "$w" listing))" ;; esac)"
+record serve.no_directory_listing yes "$(case "$(val "$w" listing)" in (403|404) echo yes ;; (*) echo "no ($(val "$w" listing))" ;; esac)"
 
 # --- clients --------------------------------------------------------------------------------
+# The download proves the mirror serves packages: reinstall --downloadonly where nginx is installed
+# already (tenants since dmz-ingress), install --downloadonly elsewhere.
 for h in tenant-a-app-01 ca-a; do
   r=$(on $h 'echo repos=$(dnf -q repolist --enabled 2>/dev/null | tail -n +2 | awk "{print \$1}" | sort | xargs)
 echo makecache=$(dnf -y -q --refresh makecache >/dev/null 2>&1 && echo ok || echo fail)
-echo install=$(dnf -y -q install --downloadonly --destdir /tmp/cr-repo-dl nginx >/dev/null 2>&1 && ls /tmp/cr-repo-dl/nginx-[0-9]*.rpm >/dev/null 2>&1 && echo ok || echo fail); rm -rf /tmp/cr-repo-dl
+echo install=$( { dnf -y -q reinstall --downloadonly --destdir /tmp/cr-repo-dl nginx || dnf -y -q install --downloadonly --destdir /tmp/cr-repo-dl nginx; } >/dev/null 2>&1; ls /tmp/cr-repo-dl/nginx-[0-9]*.rpm >/dev/null 2>&1 && echo ok || echo fail); rm -rf /tmp/cr-repo-dl
 echo internet=$(curl -s -m5 -o /dev/null https://repo.almalinux.org && echo open || echo blocked)
 echo fresh=$(/usr/local/sbin/cloud-ref-repo-freshness | grep -c "state=fresh")
 since=$(date "+%Y-%m-%d %H:%M:%S")

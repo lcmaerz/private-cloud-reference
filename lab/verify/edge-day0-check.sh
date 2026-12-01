@@ -23,9 +23,9 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-eval "wan=\${$addr_var:-}"; wan=${wan%/*}
-eval "port=\${$port_var:-51820}"
-eval "host=\${$ssh_var:-}"
+wan=${!addr_var:-}; wan=${wan%/*}
+port=${!port_var:-51820}
+host=${!ssh_var:-}
 sudo="sudo -n "
 [ "${host%@*}" = "root" ] && sudo=""
 
@@ -80,7 +80,7 @@ record gw.forward_policy drop "$(val forward_policy)"
 rules=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "${sudo}sed -n '/^\[RULES\]/,\$p' /etc/pve/firewall/$vmid.fw" 2>/dev/null | grep -E '^(IN|OUT) ' | sed 's/ #.*//')
 # wg0, plus public HTTPS while the site's ingress is open (dmz-ingress, SITE_*_INGRESS_OPEN).
 open_var=SITE_A_INGRESS_OPEN; [ "$site" = site-b ] && open_var=SITE_B_INGRESS_OPEN
-eval "ing=\${$open_var:-0}"
+ing=${!open_var:-0}
 want_in="IN ACCEPT -i net0 -p udp -dport $port"
 [ "$ing" = 1 ] && want_in="$want_in
 IN ACCEPT -i net0 -p tcp -dport 443"
@@ -88,7 +88,7 @@ record hv.wan_rules_in "$want_in" "$(printf '%s\n' "$rules" | grep '^IN ')"
 
 if [ "$site" = site-b ]; then
   # edge-gw-b's WAN is the operator's LAN: outbound it may reach only the router there.
-  eval "gw_lan=\${SITE_B_EDGE_WAN_GW:-}"
+  gw_lan=${SITE_B_EDGE_WAN_GW:-}
   record hv.wan_rules_out "OUT ACCEPT -i net0 -dest $gw_lan|OUT DROP -i net0 -dest 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10" \
     "$(printf '%s\n' "$rules" | grep '^OUT ' | tr '\n' '|' | sed 's/|$//')"
   # Active: edge-gw-b tries the workstation and the PVE host on the LAN; the host counts
@@ -118,6 +118,7 @@ print("to_gw=%d" % to_gw); print("to_lan=%d" % to_lan)
 PY2
   sn=$!
   sleep 3
+  # shellcheck disable=SC2087 # expanded here on purpose; the escaped \$ parts run on the gateway
   a=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -b 10.90.254.10 "ops@$wg0" 'bash -s' 2>/dev/null <<EOF
 echo gw_ping=\$(ping -c2 -W2 $gw_lan >/dev/null 2>&1 && echo answers || echo silent)
 echo ws=\$(ping -c2 -W2 ${OPERATOR_LAN_IP:-192.0.2.1} >/dev/null 2>&1 && echo answers || echo silent)

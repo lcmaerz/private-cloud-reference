@@ -26,8 +26,8 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
-eval "target=\${$ssh_var:-}"
+cd "$repo" || exit 1
+target=${!ssh_var:-}
 sudo="sudo -n "
 [ "${target%@*}" = "root" ] && sudo=""
 

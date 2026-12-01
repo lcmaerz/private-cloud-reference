@@ -60,6 +60,7 @@ use_token() { # user
 
 echo "==> template check for $site ($host_ip, VMID $vmid)"
 node=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" 'hostname -s' 2>/dev/null)
+# shellcheck disable=SC2087 # expanded here on purpose; the escaped \$ parts run on the host
 host=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "${sudo}bash -s" 2>/dev/null <<EOF
 c=\$(qm config $vmid 2>/dev/null)
 echo "template=\$(printf '%s\n' "\$c" | sed -n 's/^template: //p')"

@@ -23,7 +23,7 @@ set -a
 # shellcheck source=/dev/null
 . "$repo/.env"
 set +a
-cd "$repo"
+cd "$repo" || exit 1
 ROOT_CRT=$(lab/workstation/pki-root.sh cert)
 ROOT_KEY="${ROOT_CRT%.crt}.key"
 
