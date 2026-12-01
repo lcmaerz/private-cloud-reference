@@ -12,6 +12,10 @@ Lab substrate, production patterns: one host per site here, three-node clusters 
 is [RFC-001](docs/rfc-001.md); what each lab constraint becomes in production is in
 [RFC-001 section 11](docs/rfc-001.md#11-lab-scope-and-production-graduation).
 
+> **Scope and provenance:** This is an independent reference architecture codifying patterns for regulated
+> VMware-exit and sovereign private-cloud platforms. Built from scratch on the author's own lab hardware, it
+> contains no proprietary code, configuration, or data from any employer or client.
+
 ## Topology
 
 ![Topology: two sites side by side; the operator reaches the hypervisors over wg-oob and the edge gateways over wg0; public 443 enters each edge gateway; Site A's hypervisor sends backups and journals to Site B's host plane; both sites report to a dead-man monitor in a third location](docs/topology.svg)
@@ -78,6 +82,29 @@ Art. 25, 28 and 30. This is an engineering mapping for review, not a certificati
   (isolated from guest networks); both are documented deviations outside the kit.
 - The evidence comes from the operator's own drills; no third party has audited it.
 
+## Decisions and trade-offs
+
+Architecture is defined as much by what is excluded as by what is built. Rather than building a hyperscaler
+stack for a mid-sized footprint, this design focuses on operational determinism, auditability, and a clean
+migration path:
+
+| Decision | Chosen approach | Rejected alternative | Rationale |
+| :--- | :--- | :--- | :--- |
+| **Hypervisor and edge substrate** | Proxmox VE and PBS; nftables edge gateways from code | Day-1 OpenStack | Avoids control-plane overhead where VM count, rather than multi-tenant self-service, is the primary driver. |
+| **Cluster topology** | Shared-nothing sites with a local three-node cluster per site | Clusters or synchronous replication stretched across the WAN | Eliminates cross-site split-brain failure modes and WAN latency sensitivity; recovery relies on tested backup and restore drills with qualified RTOs. |
+| **Network fabric** | Plain WireGuard site links, nftables gateways, and PVE VLAN SDN for tenant networks | A managed mesh VPN or an overlay fabric | Avoids third-party control planes and keeps packet paths, fail-closed forwarding rules, and spoofed-source verification transparent enough to audit line by line. |
+| **Container orchestration** | Deferred (IaaS-first) | Bare-metal Kubernetes | Prevents mixing cluster-orchestration complexity with hypervisor fault domains; Kubernetes belongs on top of the IaaS layer once introduced. |
+| **Control and evidence** | Automated drills and escrow keys | Manual runbooks and static documentation | DORA and FINMA accountability stays with the regulated entity; compliance posture is treated as continuously verifiable state across 35 test suites. |
+
+### Graduation path to OpenStack and Kubernetes
+
+This kit is designed as an immediate VMware replacement, not a dead end. As set out in the RFC's non-goals
+([section 2](docs/rfc-001.md#2-invariants-non-goals-assumptions)), the trigger to introduce OpenStack is tenant
+demand for self-service networking and isolated identity, not raw VM scale. When that threshold is reached,
+Kubernetes deploys on top of OpenStack rather than bare metal; the OS-layer roles (host hardening, PKI,
+telemetry agents, evidence drills) carry over intact, while the routing, isolation and provisioning layers are
+replaced.
+
 ## Stack
 
 - **Substrate:** Proxmox VE 9.3 and Proxmox Backup Server; AlmaLinux 10 guests
@@ -114,6 +141,12 @@ No third-party control plane.
 
 Getting started on a lab: [`lab/README.md`](lab/README.md) brings up Plane 1; the RFC lists the
 stages in order.
+
+## How this was built
+
+The architecture, decisions, regulatory mapping, and acceptance criteria are mine; an AI coding assistant
+wrote most of the code and drafted much of the documentation under my direction and review. Every drill ran
+against live infrastructure, and the 73 findings record where it broke the design or the drills themselves.
 
 ## License
 
