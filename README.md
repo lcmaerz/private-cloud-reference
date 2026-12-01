@@ -5,7 +5,8 @@
 A reference architecture for regulated European MSPs (50-500 VMs, 2-20 tenants) and for internal platform
 teams at banks and insurers moving off VMware: two shared-nothing Proxmox VE sites, built entirely from
 code. What sets it apart from a conventional hand-run Proxmox stack is policy as data with a continuous
-evidence pipeline: every control has an executable drill that writes timestamped, signed evidence.
+evidence pipeline: every control has an executable drill that writes timestamped, signed evidence. Five-year
+cost and risk against VCF and a conventional Proxmox stack: [TCO and risk comparison](docs/tco-risk-comparison.md).
 
 Lab substrate, production patterns: one host per site here, three-node clusters in production. The design
 is [RFC-001](docs/rfc-001.md); what each lab constraint becomes in production is in
@@ -93,6 +94,7 @@ No third-party control plane.
 | Path | Contents |
 | --- | --- |
 | `docs/rfc-001.md` | The design: invariants, network, components, drills, findings, graduation |
+| `docs/tco-risk-comparison.md` | Five-year cost and risk: VCF, a conventional Proxmox stack, this kit |
 | `tofu/` | OpenTofu: VMs, per-VM hypervisor firewalls, the topology contract for Ansible |
 | `playbooks/` | Ansible: edge gateways, PKI, package mirror, observability, ingress |
 | `config/` | Dynamic inventory; PII redaction patterns and their test corpus |
