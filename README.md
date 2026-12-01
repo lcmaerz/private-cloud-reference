@@ -41,7 +41,7 @@ missed run pages.
 ## Topology
 
 ```mermaid
-flowchart LR
+flowchart TB
   OP["Operator workstation<br/>keys in Keychain"]
   NET(("Internet"))
   subgraph A["Site A · pve-site-a"]
