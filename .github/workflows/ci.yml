@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13" # ansible-core 2.22 requires >= 3.13
       - name: ansible-lint
         run: |
           pip install --quiet "ansible-core==2.22.0" "ansible-lint==26.11.1"
